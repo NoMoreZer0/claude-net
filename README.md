@@ -15,14 +15,33 @@ show which files it is working on.
 
 ## Setup
 
-You need macOS or Linux, [Claude Code](https://code.claude.com) and
-[Go](https://go.dev/dl/) 1.21 or newer (on a Mac: `brew install go`).
+You need macOS or Linux and [Claude Code](https://code.claude.com).
 
 **1. Install**
 
 ```sh
-go install github.com/NoMoreZer0/claude-net@latest
+curl -fsSL https://raw.githubusercontent.com/NoMoreZer0/claude-net/main/install.sh | sh
 ```
+
+This downloads the ready-made program to `~/.local/bin`. Run it again to update.
+
+<details>
+<summary><b>Other ways to install</b></summary>
+
+- **By hand:** download the file for your system from
+  [Releases](https://github.com/NoMoreZer0/claude-net/releases/latest), unpack
+  it and put `claude-net` in a folder on your path.
+- **With [Go](https://go.dev/dl/) 1.21 or newer:**
+  `go install github.com/NoMoreZer0/claude-net@latest`
+- **From source:**
+
+  ```sh
+  git clone https://github.com/NoMoreZer0/claude-net
+  cd claude-net
+  go build -o claude-net .
+  ./claude-net
+  ```
+</details>
 
 **2. Run it in your project folder**, with Claude Code open there in another terminal
 
@@ -42,22 +61,13 @@ claude-net connect
 <details>
 <summary><b>"command not found: claude-net"</b></summary>
 
-Go puts programs in `~/go/bin`. Add that folder to your path, then open a new terminal:
+Add its folder to your path, then open a new terminal:
 
 ```sh
-echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc    # for bash: ~/.bashrc
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc    # for bash: ~/.bashrc
 ```
-</details>
 
-<details>
-<summary><b>Build it from source instead</b></summary>
-
-```sh
-git clone https://github.com/NoMoreZer0/claude-net
-cd claude-net
-go build -o claude-net .
-./claude-net
-```
+If you installed it with `go install`, the folder is `$HOME/go/bin` instead.
 </details>
 
 <details>

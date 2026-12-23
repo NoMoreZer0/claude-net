@@ -1,3 +1,4 @@
 /claude-net
 /.claude/
 .DS_Store
+/dist/

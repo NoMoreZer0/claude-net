@@ -18,5 +18,5 @@ will take it as yours. That includes an agent with shell access that has been
 tricked by something it read. If that worries you, connect only projects where
 you need messages; `claude-net disconnect` turns them off.
 
-Keep the program outside of your projects, as `go install` does. The hook runs
+Keep the program outside of your projects, as the installer does. The hook runs
 it after every tool call, so an agent should not be able to replace it.

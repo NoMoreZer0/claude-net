@@ -1,0 +1,467 @@
+package main
+
+import (
+	"math"
+	"math/rand"
+	"time"
+)
+
+const (
+	longAgo   = -1e6 // birth time of things that skip their animation
+	maxDust   = 260  // per agent
+	travel    = 0.9  // seconds a new hub takes to reach the rim
+	reportFor = 0.9
+	failFor   = 1.4
+)
+
+type State int
+
+const (
+	Working State = iota
+	Done
+	Failed
+)
+
+// callNode is one tool call in an agent's cluster.
+type callNode struct {
+	name  string
+	born  float64
+	err   bool
+	errAt float64
+}
+
+type dust struct {
+	call   int // index into calls, or -1 for the hub (tokens written)
+	dx, dy float64
+	born   float64
+}
+
+// fan is the line from an agent to a project file it touched.
+type fan struct {
+	file int
+	last float64
+	seq  int // order of the latest touch
+}
+
+type Agent struct {
+	ID, Type, Desc string
+	Parent         *Agent
+	Color          RGB
+	NX, NY         float64 // rim position, -1..1 on both axes
+	Born           float64
+	State          State
+	Idle           bool // main session only: waiting for the user
+	EndedAt        float64
+	Flash          float64
+	Tokens         int
+	Tool, Label    string
+	LabelAt        float64
+	LastEvent      time.Time
+	Started        time.Time
+	Log            []logEntry
+
+	calls   []callNode
+	shape   int
+	spin    float64 // the cluster turns while its agent works
+	flat    float64
+	dust    []dust
+	fans    map[int]*fan
+	touches int
+	size    float64 // smoothed call count, so growth is gradual
+	tokRest int
+}
+
+type fileState struct {
+	last   float64
+	color  RGB
+	agents map[*Agent]bool
+}
+
+type pulse struct {
+	agent *Agent
+	file  int // target file, or -1 for the agent's parent (report packets)
+	start float64
+	dur   float64
+
+	inbound bool // from the parent instead of to it
+}
+
+type tick struct {
+	T     time.Time
+	Who   string
+	Text  string
+	Color RGB
+	Err   bool
+}
+
+// logEntry is one step of an agent's history, shown when it is opened.
+type logEntry struct {
+	T    time.Time
+	Kind Kind // EvPrompt, EvText, EvCall, EvFail, EvFinish or EvMail
+	Text string
+}
+
+type callRef struct {
+	agent *Agent
+	idx   int
+}
+
+// World holds what is on screen. Positions are functions of time, not of
+// integrated physics, so nothing drifts and history can be loaded instantly.
+type World struct {
+	Now    float64
+	Aspect float64
+	Repo   *Repo
+	Main   *Agent
+	Agents []*Agent // excludes Main, in spawn order
+	Ticker []tick
+
+	First, Last            time.Time
+	Tokens, Calls, FailCnt int
+
+	byID   map[string]*Agent
+	byCall map[string]*Agent // launching call -> agent
+	calls  map[string]callRef
+	files  map[int]*fileState
+	pulses []pulse
+	colors map[string]RGB
+	rng    *rand.Rand
+}
+
+func newWorld(repo *Repo) *World {
+	w := &World{
+		Aspect: 2, Repo: repo,
+		byID: map[string]*Agent{}, byCall: map[string]*Agent{}, calls: map[string]callRef{},
+		files: map[int]*fileState{}, colors: map[string]RGB{}, rng: rand.New(rand.NewSource(1)),
+	}
+	w.Main = &Agent{Type: "claude", Color: mainColor, Born: longAgo, Flash: longAgo, LabelAt: longAgo, fans: map[int]*fan{}}
+	w.byID[""] = w.Main
+	return w
+}
+
+// Apply feeds one event in. With instant set it lands fully settled, which is
+// how history is loaded.
+func (w *World) Apply(e Event, instant bool) {
+	now := w.Now
+	if instant {
+		now = longAgo
+	}
+	if w.First.IsZero() {
+		w.First = e.T
+	}
+	if e.T.After(w.Last) {
+		w.Last = e.T
+	}
+
+	if e.Kind == EvSpawn {
+		w.spawn(e, now)
+		return
+	}
+	a := w.byID[e.Agent]
+	if e.Kind == EvFail && e.CallID != "" {
+		a = w.byCall[e.CallID]
+	}
+	if a == nil {
+		return // e.g. a background shell
+	}
+	a.LastEvent = e.T
+	if a.Started.IsZero() {
+		a.Started = e.T
+	}
+	a.Idle = e.Kind == EvIdle
+	record := func(k Kind, text string) {
+		if text != "" {
+			a.Log = append(a.Log, logEntry{e.T, k, text})
+		}
+	}
+
+	switch e.Kind {
+	case EvPrompt:
+		record(EvPrompt, e.Text)
+		if a == w.Main { // an agent's task is already announced by its launch
+			a.Flash = now
+			w.say(e.T, a, "prompt "+e.Label, false)
+		}
+
+	case EvMail:
+		record(EvMail, e.Text)
+
+	case EvText:
+		record(EvText, e.Text)
+
+	case EvTokens:
+		a.Tokens += e.Tokens
+		w.Tokens += e.Tokens
+		a.tokRest += e.Tokens
+		n := a.tokRest / 400
+		a.tokRest %= 400
+		w.puff(a, -1, min(n, 12), now)
+
+	case EvCall:
+		if a.State != Working { // a finished agent was sent more work
+			a.State = Working
+			a.Flash = now
+		}
+		w.Calls++
+		record(EvCall, e.Tool+" "+e.Label)
+		a.Tool, a.Label, a.LabelAt = e.Tool, e.Label, now
+		idx := len(a.calls)
+		a.calls = append(a.calls, callNode{name: e.Tool + " " + e.Label, born: now})
+		w.calls[e.CallID] = callRef{a, idx}
+		hits := 0
+		for _, p := range e.Paths {
+			f, near, inside := w.Repo.Find(p)
+			if !inside || (f < 0 && !e.Explicit) || f == 0 {
+				continue
+			}
+			if f < 0 {
+				if len(w.Repo.Nodes) < maxCoreNodes+400 {
+					f = w.Repo.Grow(p, near, w.rng)
+				} else {
+					f = near
+				}
+			}
+			w.touch(a, f, now, instant)
+			if hits++; hits >= 12 {
+				break
+			}
+		}
+		w.say(e.T, a, e.Tool+" "+e.Label, false)
+
+	case EvResult:
+		ref, ok := w.calls[e.CallID]
+		if !ok {
+			return
+		}
+		delete(w.calls, e.CallID)
+		if e.Lines > 0 {
+			w.puff(ref.agent, ref.idx, min(1+e.Lines/25, 24), now)
+		}
+		if e.Err {
+			c := &ref.agent.calls[ref.idx]
+			c.err, c.errAt = true, now
+			w.FailCnt++
+			record(EvFail, "failed: "+e.Text)
+			w.say(e.T, a, "tool call failed", true)
+		}
+
+	case EvFinish:
+		record(EvFinish, e.Text)
+		if a == w.Main || a.State != Working {
+			return
+		}
+		a.State, a.EndedAt = Done, now
+		w.say(e.T, a, "reported back: "+a.Desc, false)
+		if !instant {
+			for i := 0; i < 9; i++ {
+				w.pulses = append(w.pulses, pulse{agent: a, file: -1, start: now + float64(i)*0.05, dur: reportFor - 0.4})
+			}
+			a.Parent.Flash = now + reportFor - 0.4
+		}
+
+	case EvFail:
+		if a == w.Main || a.State == Failed {
+			return
+		}
+		a.State, a.EndedAt = Failed, now
+		record(EvFail, "agent failed")
+		w.FailCnt++
+		w.say(e.T, a, "FAILED: "+a.Desc, true)
+	}
+}
+
+func (w *World) spawn(e Event, now float64) {
+	if w.byID[e.Agent] != nil {
+		return
+	}
+	parent := w.Main
+	if ref, ok := w.calls[e.CallID]; ok {
+		parent = ref.agent
+	}
+	col, ok := w.colors[e.AgentType]
+	if !ok {
+		col = palette[len(w.colors)%len(palette)]
+		w.colors[e.AgentType] = col
+	}
+	a := &Agent{
+		ID: e.Agent, Type: e.AgentType, Desc: e.Desc, Parent: parent, Color: col,
+		Born: now, Flash: now + travel, LabelAt: now + travel*0.6, LastEvent: e.T, Started: e.T,
+		fans: map[int]*fan{},
+	}
+	a.NX, a.NY = w.place()
+	n := len(w.Agents)
+	a.shape = (n + n/shapes) % shapes
+	a.spin, a.flat = w.rng.Float64()*2*math.Pi, 0.72+0.28*w.rng.Float64()
+	a.Color = tint(col, w.rng.Float64()*44-22)
+	w.byID[e.Agent] = a
+	if e.CallID != "" {
+		w.byCall[e.CallID] = a
+	}
+	w.Agents = append(w.Agents, a)
+	w.say(e.T, a, "spawned: "+e.Desc, false)
+}
+
+// place picks the free-est of many random spots on the rim.
+func (w *World) place() (float64, float64) {
+	bx, by, best := 0.0, 0.0, -1.0
+	for i := 0; i < 160; i++ {
+		th := w.rng.Float64() * 2 * math.Pi
+		r := 0.68 + w.rng.Float64()*0.32
+		x, y := math.Cos(th)*r*0.88, math.Sin(th)*r*0.84
+		d := 9.0
+		for _, o := range w.Agents {
+			d = math.Min(d, math.Hypot((x-o.NX)*w.Aspect, y-o.NY))
+		}
+		if d > best {
+			bx, by, best = x, y, d
+		}
+		if len(w.Agents) == 0 {
+			break
+		}
+	}
+	return bx, by
+}
+
+func (w *World) touch(a *Agent, f int, now float64, instant bool) {
+	fs := w.files[f]
+	if fs == nil {
+		fs = &fileState{agents: map[*Agent]bool{}}
+		w.files[f] = fs
+	}
+	arrive := now
+	if !instant {
+		arrive += 0.3
+		if len(w.pulses) < 400 {
+			w.pulses = append(w.pulses, pulse{agent: a, file: f, start: now, dur: 0.35})
+		}
+	}
+	fs.last, fs.color = arrive, a.Color
+	fs.agents[a] = true
+	if a.fans[f] == nil {
+		a.fans[f] = &fan{file: f}
+	}
+	a.touches++
+	a.fans[f].last, a.fans[f].seq = now, a.touches
+}
+
+func (w *World) puff(a *Agent, call, n int, now float64) {
+	for i := 0; i < n && len(a.dust) < maxDust; i++ {
+		a.dust = append(a.dust, dust{call, w.rng.NormFloat64(), w.rng.NormFloat64(), now})
+	}
+}
+
+func (w *World) say(t time.Time, a *Agent, text string, err bool) {
+	w.Ticker = append(w.Ticker, tick{t, a.Type, text, a.Color, err})
+	if len(w.Ticker) > 8 {
+		w.Ticker = w.Ticker[1:]
+	}
+}
+
+// Step advances animation time by dt seconds.
+func (w *World) Step(dt float64) {
+	w.Now += dt
+	k := 1 - math.Exp(-dt*4)
+	w.Main.size += (float64(len(w.Main.calls)) - w.Main.size) * k
+	for _, a := range w.Agents {
+		a.size += (float64(len(a.calls)) - a.size) * k
+		if a.State == Working {
+			a.spin += dt * 0.12
+		}
+	}
+	live := w.pulses[:0]
+	for _, p := range w.pulses {
+		if w.Now < p.start+p.dur {
+			live = append(live, p)
+		}
+	}
+	w.pulses = live
+}
+
+// Settle finishes gradual growth after history was loaded.
+func (w *World) Settle() {
+	for _, a := range append([]*Agent{w.Main}, w.Agents...) {
+		a.size = float64(len(a.calls))
+	}
+}
+
+// RetireStale marks agents silent for long as done, for sessions that were
+// interrupted. New activity brings them back.
+func (w *World) RetireStale(now time.Time, after time.Duration) {
+	for _, a := range w.Agents {
+		if a.State == Working && now.Sub(a.LastEvent) > after {
+			a.State, a.EndedAt = Done, longAgo
+		}
+	}
+}
+
+func (w *World) Active() int {
+	n := 0
+	for _, a := range w.Agents {
+		if a.State == Working {
+			n++
+		}
+	}
+	return n
+}
+
+func easeOut(t float64) float64 {
+	t = clamp01(t)
+	return 1 - math.Pow(1-t, 3)
+}
+
+func clamp01(t float64) float64 { return math.Max(0, math.Min(1, t)) }
+
+// hub is where an agent is now; new agents fly out from their parent.
+func (w *World) hub(a *Agent) (float64, float64) {
+	if a.Parent == nil {
+		return 0, 0
+	}
+	t := easeOut((w.Now - a.Born) / travel)
+	out := 1.0
+	if a.State != Working {
+		out += 0.04 * easeOut((w.Now-a.EndedAt)/2)
+	}
+	if t >= 1 {
+		return a.NX * out, a.NY * out
+	}
+	px, py := w.hub(a.Parent)
+	return px + (a.NX-px)*t, py + (a.NY-py)*t
+}
+
+// radius of an agent's cluster, relative to half the short side of the screen.
+func (w *World) radius(a *Agent) float64 {
+	r := 0.055 + 0.021*math.Sqrt(a.size)
+	if a == w.Main {
+		return math.Min(r*1.6, 0.42)
+	}
+	r = math.Min(r, 0.27)
+	switch a.State {
+	case Done:
+		r *= 1 - 0.2*easeOut((w.Now-a.EndedAt-reportFor)/2)
+	case Failed:
+		r *= 1 + 1.2*easeOut((w.Now-a.EndedAt)/failFor)
+	}
+	return r
+}
+
+// callPos is a call's offset from its hub.
+func (w *World) callPos(a *Agent, i int) (float64, float64) {
+	x, y := layoutCall(a.shape, i, a.size)
+	r := w.radius(a) * easeOut((w.Now-a.calls[i].born)/0.5)
+	if a == w.Main {
+		return x * r, y * r
+	}
+	y *= a.flat
+	sin, cos := math.Sincos(a.spin)
+	return (x*cos - y*sin) * r, (x*sin + y*cos) * r
+}
+
+func (w *World) dustPos(a *Agent, d *dust) (float64, float64) {
+	x, y, spread := 0.0, 0.0, 0.16
+	if d.call >= 0 {
+		x, y = w.callPos(a, d.call)
+		spread = 0.07 // close to the call, so the cluster keeps its shape
+	}
+	m := w.radius(a) * spread * easeOut((w.Now-d.born)/0.7)
+	return x + d.dx*m, y + d.dy*m
+}

@@ -1,0 +1,166 @@
+# claude-net
+
+**See your Claude Code session as a living network, and talk to every agent in it.**
+
+![A network growing as Claude launches agents](docs/network.gif)
+
+Run it in a second terminal, next to Claude Code. Your project sits in the
+middle. Each subagent Claude launches grows its own cluster around it, and lines
+show which files it is working on.
+
+- **Watch live**, or replay any past session at the speed you like
+- **Open an agent** to see its task, every step it took and its report
+- **Talk to it** while it works, without interrupting the others
+- **Private**: it reads local files, has no telemetry and makes no network connections
+
+## Setup
+
+You need macOS or Linux, [Claude Code](https://code.claude.com) and
+[Go](https://go.dev/dl/) 1.21 or newer (on a Mac: `brew install go`).
+
+**1. Install**
+
+```sh
+go install github.com/NoMoreZer0/claude-net@latest
+```
+
+**2. Run it in your project folder**, with Claude Code open there in another terminal
+
+```sh
+cd your-project
+claude-net
+```
+
+That's all you need for watching.
+
+**3. To talk to agents**, connect the project once
+
+```sh
+claude-net connect
+```
+
+<details>
+<summary><b>"command not found: claude-net"</b></summary>
+
+Go puts programs in `~/go/bin`. Add that folder to your path, then open a new terminal:
+
+```sh
+echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc    # for bash: ~/.bashrc
+```
+</details>
+
+<details>
+<summary><b>Build it from source instead</b></summary>
+
+```sh
+git clone https://github.com/NoMoreZer0/claude-net
+cd claude-net
+go build -o claude-net .
+./claude-net
+```
+</details>
+
+<details>
+<summary><b>Try it without a session of your own</b></summary>
+
+This makes an invented session, the one in the pictures, and plays it. Run it
+from a clone of this repository:
+
+```sh
+python3 docs/demo.py /tmp/net-demo
+CLAUDE_CONFIG_DIR=/tmp/net-demo/claude claude-net replay skyport-demo
+```
+</details>
+
+## Fly into an agent
+
+Click an agent, or pick it with the arrow keys and press `enter`. The camera
+flies in and its history opens beside it.
+
+![Flying into one agent, then on to another](docs/zoom.gif)
+
+## Talk to an agent
+
+Press `m`, type, press `enter`. The agent reads your message after its current
+step and answers in the same panel.
+
+![Sending a message to a working agent and getting a reply](docs/chat.gif)
+
+| The agent is | What happens |
+|---|---|
+| Working | It reads your message after its current step |
+| Finished | Claude is asked to pass your message on |
+| Claude itself, idle | It wakes up and answers |
+
+Approvals still belong in the Claude Code window: Claude doesn't accept a
+message from here as permission for something.
+
+## Reading the picture
+
+![The whole network with the agent list](docs/network.png)
+
+| On screen | Meaning |
+|---|---|
+| Grey web in the middle | Your project: files, folders, and files that mention each other |
+| White hub | The main Claude session |
+| Coloured hub | A subagent. Same type, similar colour; bigger means more tokens written |
+| Dots around a hub | Its steps, such as reading a file or running a command |
+| Lines to the middle | The files it touched last |
+| Bigger file dot | More than one agent touched that file |
+| Turning cluster | Still working |
+| Faded cluster | Finished |
+| Red | Something failed |
+
+The shapes have no meaning. They only help you tell agents apart.
+
+## Keys
+
+| Key | Does |
+|---|---|
+| `↑` `↓` or click | Pick an agent |
+| `enter` or click again | Open it |
+| `m` | Write to it: `enter` sends, `shift+enter` starts a new line |
+| `u` `d` or mouse wheel | Scroll its history |
+| `esc` | Back |
+| `l` | Show or hide the list |
+| `space` | Pause |
+| `+` `-` `r` | Replay: faster, slower, restart |
+| `q` | Quit |
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `claude-net` | Follow the session in this folder |
+| `claude-net list` | List recent sessions |
+| `claude-net replay [session]` | Play a session back |
+| `claude-net connect` / `disconnect` | Turn messages on or off for this folder |
+| `claude-net help` | Everything else |
+
+## Good to know
+
+- **Terminal:** it needs truecolor and a font with braille characters. iTerm2,
+  Ghostty, Kitty, WezTerm and Alacritty have both. From 150 columns wide, the
+  network and the chat fit side by side.
+- **`shift+enter` sends anyway?** Your terminal doesn't report that key. Use
+  `option+enter` or `ctrl+j`.
+- **Selecting text:** the program uses the mouse, so hold `option` in iTerm2, or
+  `shift` in most other terminals.
+- **What `connect` changes:** it adds hooks to `.claude/settings.local.json` in
+  your project, which `disconnect` removes. They hold the path of the program,
+  so connect again if you move it, and keep that file out of git.
+- **Updates to Claude Code:** its log format is internal and can change. If the
+  picture stops making sense, please open an issue.
+
+## Security
+
+- Reads session logs in `~/.claude/projects` and the files of your project.
+- Writes messages to `~/.claude-net/mail`, readable only by you and removed once read.
+- Any program running as you, including an agent with shell access, can also send
+  messages to connected sessions. Connect only the projects where you need it.
+
+Found a problem? See [SECURITY.md](SECURITY.md).
+
+---
+
+[MIT license](LICENSE). Unofficial project, not affiliated with Anthropic.

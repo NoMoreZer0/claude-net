@@ -51,6 +51,7 @@ func (u *UI) camera(w *World) camera {
 }
 
 func (u *UI) advance(w *World, dt float64) {
+	w.fade(dt)
 	m := &u.anim
 	if !m.on {
 		m.on, m.t = true, flyTime

@@ -93,7 +93,7 @@ func (w *World) delivered(a *Agent, viaMain bool, now time.Time) {
 	}
 	w.say(now, a, "your message was delivered", false)
 	a.Flash = w.Now
-	if a != w.Main {
+	if a != w.Main && !a.leaving && !a.gone {
 		for i := 0; i < 5; i++ {
 			w.pulses = append(w.pulses, pulse{agent: a, file: -1, start: w.Now + float64(i)*0.05, dur: 0.5, inbound: true})
 		}

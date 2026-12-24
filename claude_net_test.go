@@ -598,20 +598,82 @@ func TestEditDraft(t *testing.T) {
 }
 
 func TestShapesStayInTheirDisc(t *testing.T) {
-	for s := 0; s < shapes; s++ {
-		seen := map[[2]float64]bool{}
-		for i := 0; i < 150; i++ {
-			x, y := layoutCall(s, i, 150)
-			if r := math.Hypot(x, y); !(r <= 1.1) || seen[[2]float64{x, y}] {
-				t.Fatalf("shape %d call %d at %v,%v", s, i, x, y)
-			}
-			seen[[2]float64{x, y}] = true
-			for _, l := range linksOf(s, i) {
-				if l < -1 || l >= i {
-					t.Fatalf("shape %d call %d links to %d", s, i, l)
+	in := func(f form, x, y, light float64) {
+		t.Helper()
+		if !(math.Hypot(x, y) <= 1.1 && light >= 0 && light <= 1) {
+			t.Fatalf("%+v: %v,%v light %v", f, x, y, light)
+		}
+	}
+	for s := 0; s <= shapes; s++ {
+		for _, n := range []int{0, 1, 5, 40, 150} {
+			for ph := 0.0; ph < 9; ph += 1.7 {
+				f := form{s, float64(n), ph, math.Mod(ph, 1)}
+				seen := map[[2]float64]bool{}
+				for i := 0; i < n; i++ {
+					x, y, light := f.call(i)
+					in(f, x, y, light)
+					if at := [2]float64{math.Round(x * 1e6), math.Round(y * 1e6)}; seen[at] && s != shapeHelix { // its strands cross
+						t.Fatalf("%+v: call %d hides another", f, i)
+					} else {
+						seen[at] = true
+					}
+					if ax, ay := f.along(i, 1); math.Hypot(ax-x, ay-y) > 1e-9 {
+						t.Fatalf("%+v: the way to call %d ends elsewhere", f, i)
+					}
 				}
+				f.frame(true, func(x0, y0, x1, y1, light float64) {
+					in(f, x0, y0, light)
+					in(f, x1, y1, light)
+				})
 			}
 		}
+	}
+}
+
+func TestEachTypeKeepsItsShape(t *testing.T) {
+	w := newWorld(testRepo())
+	got := map[int]string{}
+	for typ, want := range map[string]int{"tester": shapeRadar, "developer": shapeCircuit, "artist": shapeJelly, "designer": shapeCrystal, "composer": shapeHelix} {
+		s := w.shapeFor(typ)
+		if s != want || got[s] != "" || w.shapeFor(typ) != s {
+			t.Fatalf("%s got shape %d", typ, s)
+		}
+		got[s] = typ
+	}
+	if s := w.shapeFor("general-purpose"); s != shapeGlobe { // the only free one
+		t.Fatalf("got shape %d", s)
+	}
+	if s := w.shapeFor("test-runner"); s != shapeRadar { // all taken: the one that suits it
+		t.Fatalf("got shape %d", s)
+	}
+}
+
+func TestThinkingIsBetweenCalls(t *testing.T) {
+	w := newWorld(testRepo())
+	thinks := func(want bool) {
+		t.Helper()
+		if _, got := w.thinking(w.byID["x"]); got != want {
+			t.Fatalf("thinking: %v", got)
+		}
+		draw(newCanvas(160, 50), w, Status{}, &UI{})
+	}
+	w.Apply(ev(EvSpawn, "x", ""), false)
+	w.Step(1)
+	thinks(true)
+	w.Apply(ev(EvCall, "x", "a"), false)
+	w.Apply(ev(EvCall, "x", "b"), false)
+	w.Step(1)
+	thinks(false)
+	w.Apply(ev(EvResult, "x", "a"), false)
+	thinks(false) // b still runs
+	w.Apply(ev(EvResult, "x", "b"), false)
+	thinks(true)
+	w.Apply(ev(EvFinish, "x", ""), false)
+	thinks(false)
+	ph := w.byID["x"].phase
+	w.Step(1)
+	if w.byID["x"].phase != ph {
+		t.Fatal("a finished agent should hold still")
 	}
 }
 

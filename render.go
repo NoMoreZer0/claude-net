@@ -39,6 +39,7 @@ func draw(c *Canvas, w *World, st Status, u *UI) {
 	}
 	v := &view{c: c, w: w, x1: c.W, sel: u.selected(w)}
 	u.rows, u.hubs, u.logX, u.listEdge = map[int]string{}, nil, -1, 0
+	u.buttons = nil
 	list := top > 0 && c.W > listWidth+20 && u.listShown(c.W)
 	if list {
 		v.x0, u.listEdge = listWidth, listWidth
@@ -82,6 +83,9 @@ func draw(c *Canvas, w *World, st Status, u *UI) {
 			v.callNames(v.sel)
 		}
 		for _, a := range append([]*Agent{w.Main}, w.Agents...) {
+			if a.leaving {
+				continue
+			}
 			x, y := v.hub(a)
 			u.hubs = append(u.hubs, hubHit{a.ID, int(x) / 2, int(y) / 4, math.Max(3, math.Min(w.radius(a), 0.25)*v.unit*v.cam.z/2)})
 		}
@@ -176,8 +180,13 @@ func (v *view) tether(a *Agent) {
 	if a.State == Failed {
 		return
 	}
-	x0, y0 := v.hub(a.Parent)
+	x0, y0 := v.hub(v.w.launcher(a))
 	x1, y1 := v.hub(a)
+	if t := easeOut(a.broken() * 1.6); t > 0 { // reeled in by the parent
+		x1, y1 = x1+(x0-x1)*t, y1+(y0-y1)*t
+	} else {
+		x1, y1 = v.edge(a, x0, y0)
+	}
 	b, gap := 0.5+0.5*v.decay(a.Born, 1), 1
 	if a.State == Done {
 		b, gap = 0.55+0.4*v.decay(a.EndedAt, 1.2), 2
@@ -207,6 +216,13 @@ func (v *view) cluster(a *Agent) {
 	}
 	focus := v.focus(a)
 	dim *= focus
+	broken := a.broken()
+	shock := 0.0 // a white flash that starts the end
+	if broken > 0 {
+		shock = math.Exp(-broken * 9)
+		col = mix(mix(col, crimson, math.Min(1, broken*1.5)), RGB{255, 255, 255}, shock)
+		dim = math.Max(dim, shock) * (1 - broken*broken*broken)
+	}
 
 	if a.State != Failed {
 		// Only the latest files get a line; all of them would fill the screen.
@@ -232,29 +248,50 @@ func (v *view) cluster(a *Agent) {
 				b, gap = 0.45+0.5*heat, 2
 			}
 			x, y := v.file(fn.file)
-			v.c.line(lFan, hx, hy, x, y, gap, glow(col, b*focus))
+			if broken > 0 { // lets go of its files
+				t := easeOut(broken * 2.2)
+				x, y = x+(hx-x)*t, y+(hy-y)*t
+			}
+			ex, ey := v.edge(a, x, y)
+			v.c.line(lFan, ex, ey, x, y, gap, glow(col, b*focus))
 		}
 	}
 
-	for i := range a.calls {
-		cn := &a.calls[i]
-		if w.Now < cn.born {
-			continue
-		}
-		ox, oy := w.callPos(a, i)
-		x, y := v.at(nx, ny, ox, oy)
-		heat := v.decay(cn.born, 1.5)
-		if a != w.Main {
-			for _, l := range linksOf(a.shape, i) {
-				lx, ly := hx, hy
-				if l >= 0 && l < i {
-					lox, loy := w.callPos(a, l)
-					lx, ly = v.at(nx, ny, lox, loy)
-				}
-				v.c.line(lDust, lx, ly, x, y, 1, glow(col, (0.5+0.4*heat)*dim))
+	f := w.form(a)
+	glitch := 0.0
+	if n := len(a.calls); n > 0 && live {
+		for i := max(0, n-20); i < n; i++ {
+			if a.calls[i].err {
+				glitch = math.Max(glitch, 1-(w.Now-a.calls[i].errAt)/0.45)
 			}
 		}
-		c := glow(mix(col, RGB{255, 255, 255}, heat*0.7), dim*(0.75+0.25*heat))
+	}
+	put := func(ox, oy float64) (float64, float64) {
+		x, y := v.at(nx, ny, ox, oy)
+		if glitch > 0 { // rows slip sideways
+			x += (noise(math.Floor(y/3)+math.Floor(w.Now*20)*31) - 0.5) * 9 * glitch
+		}
+		return x, y
+	}
+	if broken < 0.3 {
+		f.frame(live, func(x0, y0, x1, y1, light float64) {
+			x0, y0 = put(w.turned(a, x0, y0))
+			x1, y1 = put(w.turned(a, x1, y1))
+			v.c.line(lDust, x0, y0, x1, y1, 1, glow(col, (0.22+0.6*light)*dim))
+		})
+	}
+	for i := range a.calls {
+		cn := &a.calls[i]
+		land := cn.born + strike // where the bolt from the hub lands
+		if w.Now < land {
+			continue
+		}
+		cx, cy, light := f.call(i)
+		ox, oy := w.turned(a, cx, cy)
+		ox, oy = scatter(i, ox, oy, broken)
+		x, y := put(ox, oy)
+		heat := v.decay(land, 1.5)
+		c := glow(mix(col, RGB{255, 255, 255}, math.Max(heat*0.7, 0.25*light)), dim*math.Max(0.55+0.45*light, heat))
 		size := 0.0
 		if cn.err {
 			eh := v.decay(cn.errAt, 2)
@@ -268,19 +305,38 @@ func (v *view) cluster(a *Agent) {
 		}
 		v.c.disc(lNode, x, y, size, c)
 	}
+	if broken == 0 {
+		v.activity(a, f, col, focus, put)
+	}
 	for i := range a.dust {
 		d := &a.dust[i]
-		if w.Now < d.born {
+		if w.Now < d.born || a != w.Main && v.cam.z < 1.6 && i%3 > 0 { // small clusters stay crisp
 			continue
 		}
 		ox, oy := w.dustPos(a, d)
+		ox, oy = scatter(i+len(a.calls), ox, oy, broken)
 		x, y := v.at(nx, ny, ox, oy)
 		v.c.dot(lDust, int(math.Round(x)), int(math.Round(y)), glow(col, dim*(0.5+0.4*v.decay(d.born, 1.5))))
 	}
 
 	flash := v.decay(a.Flash, 0.5)
+	if broken > 0 {
+		flash = shock
+		if t := broken * 1.8; t < 1 {
+			v.c.ring(lHot, hx, hy, 2+easeOut(t)*v.unit*0.13, glow(crimson, 1-t))
+		}
+		if broken > 0.45 { // the hub itself is gone, only pieces are left
+			return
+		}
+	}
 	r := math.Min(1.2+math.Sqrt(float64(a.Tokens))/110, 3.6)*math.Sqrt(v.cam.z) + 1.5*flash
-	v.c.disc(lHot, hx, hy, r, glow(mix(col, RGB{255, 255, 255}, 0.35+0.6*flash), math.Max(dim, flash)))
+	if a != w.Main {
+		r = math.Max(r, 2)
+	}
+	if t, ok := w.thinking(a); ok && broken == 0 { // breathing
+		r *= 1 + 0.22*math.Min(1, t)*math.Sin(t*5)
+	}
+	v.hubMark(a.shape, hx, hy, r, glow(mix(col, RGB{255, 255, 255}, 0.35+0.6*flash), math.Max(dim, flash)))
 	if t := (w.Now - a.Flash) / 0.7; t > 0 && t < 1 {
 		v.c.ring(lHot, hx, hy, r+t*v.unit*0.16, glow(col, 1-t))
 	}
@@ -290,6 +346,134 @@ func (v *view) cluster(a *Agent) {
 	if a.State == Failed {
 		if t := (w.Now - a.EndedAt) / failFor; t < 1 {
 			v.c.ring(lHot, hx, hy, r+easeOut(t)*v.unit*0.35, glow(crimson, 1-t))
+		}
+	}
+}
+
+func (v *view) hubMark(shape int, x, y, r float64, col RGB) {
+	n := math.Ceil(r * 1.6)
+	for dy := -n; dy <= n; dy++ {
+		for dx := -n; dx <= n; dx++ {
+			if inHub(shape, dx, dy, r) {
+				v.c.dot(lHot, int(math.Round(x+dx)), int(math.Round(y+dy)), col)
+			}
+		}
+	}
+}
+
+// edge is where a line from a point to an agent meets its cluster. Lines stop
+// there, so that they don't hide the shape.
+func (v *view) edge(a *Agent, x, y float64) (float64, float64) {
+	hx, hy := v.hub(a)
+	if a == v.w.Main {
+		return hx, hy
+	}
+	d := math.Hypot(x-hx, y-hy)
+	r := v.w.radius(a) * easeOut((v.w.Now-a.Born)/travel) * v.unit * v.cam.z * 1.05
+	if d <= r {
+		return x, y
+	}
+	return hx + (x-hx)*r/d, hy + (y-hy)*r/d
+}
+
+const strike = 0.22 // seconds a new call takes to jump out of the hub
+
+// jagged draws a bolt between two points; seed picks its corners.
+func (v *view) jagged(x0, y0, x1, y1, seed, wild float64, col RGB) {
+	const parts = 5
+	px, py := x0, y0
+	d := math.Hypot(x1-x0, y1-y0)
+	for i := 1.0; i <= parts; i++ {
+		x, y := x0+(x1-x0)*i/parts, y0+(y1-y0)*i/parts
+		if i < parts && d > 0 {
+			off := (noise(seed+i*7) - 0.5) * wild * d
+			x, y = x-(y1-y0)/d*off, y+(x1-x0)/d*off
+		}
+		v.c.line(lHot, px, py, x, y, 1, col)
+		px, py = x, y
+	}
+}
+
+// activity shows what an agent is doing right now: thinking, starting a call,
+// waiting for one, writing, or failing.
+func (v *view) activity(a *Agent, f form, col RGB, focus float64, put func(x, y float64) (float64, float64)) {
+	w := v.w
+	white := RGB{255, 255, 255}
+	hx, hy := v.hub(a)
+	reach := w.radius(a) * v.unit * v.cam.z
+	for i := max(0, len(a.calls)-24); i < len(a.calls); i++ {
+		cn := &a.calls[i]
+		x, y := put(w.callPos(a, i))
+		if t := w.Now - cn.born; t >= 0 && t < 2*strike { // a bolt grows, then fades
+			u := math.Min(1, t/strike)
+			c := glow(mix(white, col, 0.3), focus*(1-0.8*math.Max(0, t/strike-1)))
+			v.jagged(hx, hy, hx+(x-hx)*u, hy+(y-hy)*u, float64(i)+math.Floor(t*20)*13, 0.35, c)
+		}
+		if t := w.Now - cn.errAt; cn.err && t >= 0 && t < 1.1 { // a crack runs back to the hub
+			u := 1 - math.Min(1, t/0.3)
+			v.jagged(x, y, hx+(x-hx)*u, hy+(y-hy)*u, float64(i), 0.5, glow(crimson, focus*(1.1-t)))
+		}
+	}
+	if a.State != Working || a.Idle {
+		return
+	}
+	if t := w.Now - a.wroteAt; t >= 0 && t < 1.6 { // ripples of writing
+		for k := 0.0; k < 3; k++ {
+			if u := (t - k*0.28) / 1; u > 0 && u < 1 {
+				v.c.ring(lDust, hx, hy, 3+u*reach, glow(mix(col, white, 0.5), focus*(1-u)))
+			}
+		}
+	}
+	for _, i := range a.open[max(0, len(a.open)-8):] {
+		cn := &a.calls[i]
+		t := w.Now - cn.born - strike
+		if t < 0.3 {
+			continue
+		}
+		x, y := put(w.callPos(a, i))
+		if math.Mod(t, 0.8) < 0.5 {
+			v.c.disc(lHot, x, y, 1, glow(white, focus))
+		}
+		r := 3 + math.Min(2, v.cam.z-1)
+		for k := 0.0; k < 5; k++ { // a small spinner
+			sx, sy := polar(r, t*7-k*0.4)
+			v.c.dot(lHot, int(math.Round(x+sx)), int(math.Round(y+sy)), glow(mix(white, col, k/5), focus*(1-k*0.15)))
+		}
+	}
+	t, ok := w.thinking(a)
+	if !ok {
+		return
+	}
+	// Sparks run in from the calls; the longer the thought, the more of them.
+	count := math.Min(3+math.Floor(t*0.8), 12)
+	if len(a.calls) > 0 && w.Now < a.calls[len(a.calls)-1].born+strike {
+		return
+	}
+	for k := 0.0; k < count; k++ {
+		at := t/1.3 - k/count
+		if at < 0 {
+			continue
+		}
+		round := math.Floor(at)
+		seed := round*17 + k*5 + f.vary*100
+		for tail := 0.0; tail < 4; tail++ {
+			u := at - round - tail*0.045
+			if u < 0 {
+				break
+			}
+			u = 1 - u*u*(3-2*u)
+			var x, y float64
+			if n := len(a.calls); n > 0 {
+				x, y = f.along(int(noise(seed)*float64(n)), u)
+			} else {
+				x, y = polar(u, noise(seed)*2*math.Pi)
+			}
+			x, y = put(w.turned(a, x, y))
+			size := 0.0
+			if tail == 0 {
+				size = 1
+			}
+			v.c.disc(lHot, x, y, size, glow(mix(white, col, tail/4), focus*(1-tail*0.2)))
 		}
 	}
 }
@@ -304,7 +488,7 @@ func (v *view) pulse(p pulse) {
 	if p.file >= 0 {
 		x1, y1 = v.file(p.file)
 	} else {
-		x1, y1 = v.hub(p.agent.Parent)
+		x1, y1 = v.hub(v.w.launcher(p.agent))
 	}
 	if p.inbound {
 		x0, y0, x1, y1 = x1, y1, x0, y0
@@ -345,7 +529,7 @@ func (v *view) labels() {
 	}
 	for _, a := range list {
 		age := w.Now - a.LabelAt
-		if a.State != Working && w.Now-a.EndedAt > 4 && a != v.sel || w.Now < a.Born+travel*0.6 {
+		if a.leaving || a.State != Working && w.Now-a.EndedAt > 4 && a != v.sel || w.Now < a.Born+travel*0.6 {
 			continue
 		}
 		head, sub := a.Type, a.Tool+" "+a.Label

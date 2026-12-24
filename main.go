@@ -40,12 +40,17 @@ Keys and mouse
   enter            open its history    wheel   scroll the history
   u/d, g/G         scroll it           esc     go back
   m                message the agent (live)
+  x                delete the agent from the network, once it has finished
+  X                delete all unused agents
   l                show or hide the agent list
   space            pause               q       quit
   + and -          replay speed        r       restart the replay
 `
 
-const fps = 20
+const (
+	fps        = 20
+	staleAfter = 10 * time.Minute // an agent silent for this long was cut off
+)
 
 type options struct {
 	session, repo, size string
@@ -288,7 +293,13 @@ func live(o options) error {
 		for _, e := range evs {
 			w.Apply(e, true)
 		}
-		w.RetireStale(time.Now(), 10*time.Minute)
+		w.RetireStale(time.Now(), staleAfter)
+		w.Settle()
+		was, err := loadDeleted(s.ID)
+		if err != nil {
+			w.say(time.Now(), w.Main, "can't tell which agents you deleted: "+err.Error(), true)
+		}
+		w.dropDeleted(was)
 		w.Settle()
 		project := f.cwd()
 		if project == "" {
@@ -333,6 +344,7 @@ func live(o options) error {
 			for _, e := range evs {
 				w.Apply(e, false)
 			}
+			w.RetireStale(now, staleAfter)
 			u.post.check(w, now)
 		}
 		st := Status{Mode: "LIVE", Extra: f.session.ID[:min(8, len(f.session.ID))]}

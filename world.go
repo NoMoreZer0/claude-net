@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"math/rand"
+	"slices"
 	"time"
 )
 
@@ -28,6 +29,7 @@ type callNode struct {
 	born  float64
 	err   bool
 	errAt float64
+	done  bool // its result is in
 }
 
 type dust struct {
@@ -62,13 +64,21 @@ type Agent struct {
 
 	calls   []callNode
 	shape   int
-	spin    float64 // the cluster turns while its agent works
-	flat    float64
+	phase   float64 // the shape moves while its agent works
+	tilt    float64
+	vary    float64
+	open    []int   // calls that may still be running
+	since   float64 // time of the latest event
+	wroteAt float64 // time of the latest text
 	dust    []dust
 	fans    map[int]*fan
 	touches int
 	size    float64 // smoothed call count, so growth is gradual
 	tokRest int
+
+	leaving bool    // deleted, and falling apart
+	left    float64 // seconds into that; negative while it waits its turn
+	gone    bool    // deleted, no longer in Agents
 }
 
 type fileState struct {
@@ -125,6 +135,8 @@ type World struct {
 	files  map[int]*fileState
 	pulses []pulse
 	colors map[string]RGB
+	shapes map[string]int // by agent type
+	room   float64        // size of clusters; less when there are many
 	rng    *rand.Rand
 }
 
@@ -132,9 +144,9 @@ func newWorld(repo *Repo) *World {
 	w := &World{
 		Aspect: 2, Repo: repo,
 		byID: map[string]*Agent{}, byCall: map[string]*Agent{}, calls: map[string]callRef{},
-		files: map[int]*fileState{}, colors: map[string]RGB{}, rng: rand.New(rand.NewSource(1)),
+		files: map[int]*fileState{}, colors: map[string]RGB{}, shapes: map[string]int{}, room: 1, rng: rand.New(rand.NewSource(1)),
 	}
-	w.Main = &Agent{Type: "claude", Color: mainColor, Born: longAgo, Flash: longAgo, LabelAt: longAgo, fans: map[int]*fan{}}
+	w.Main = &Agent{Type: "claude", Color: mainColor, Born: longAgo, Flash: longAgo, LabelAt: longAgo, wroteAt: longAgo, shape: shapeBall, fans: map[int]*fan{}}
 	w.byID[""] = w.Main
 	return w
 }
@@ -164,11 +176,17 @@ func (w *World) Apply(e Event, instant bool) {
 	if a == nil {
 		return // e.g. a background shell
 	}
-	a.LastEvent = e.T
+	a.LastEvent, a.since = e.T, w.Now
 	if a.Started.IsZero() {
 		a.Started = e.T
 	}
 	a.Idle = e.Kind == EvIdle
+	if e.Kind == EvIdle || e.Kind == EvPrompt { // interrupted calls never get a result
+		for _, i := range a.open {
+			a.calls[i].done = true
+		}
+		a.open = nil
+	}
 	record := func(k Kind, text string) {
 		if text != "" {
 			a.Log = append(a.Log, logEntry{e.T, k, text})
@@ -188,6 +206,7 @@ func (w *World) Apply(e Event, instant bool) {
 
 	case EvText:
 		record(EvText, e.Text)
+		a.wroteAt = now
 
 	case EvTokens:
 		a.Tokens += e.Tokens
@@ -201,6 +220,7 @@ func (w *World) Apply(e Event, instant bool) {
 		if a.State != Working { // a finished agent was sent more work
 			a.State = Working
 			a.Flash = now
+			w.restore(a)
 		}
 		w.Calls++
 		record(EvCall, e.Tool+" "+e.Label)
@@ -208,6 +228,7 @@ func (w *World) Apply(e Event, instant bool) {
 		idx := len(a.calls)
 		a.calls = append(a.calls, callNode{name: e.Tool + " " + e.Label, born: now})
 		w.calls[e.CallID] = callRef{a, idx}
+		a.open = append(a.open, idx)
 		hits := 0
 		for _, p := range e.Paths {
 			f, near, inside := w.Repo.Find(p)
@@ -234,6 +255,8 @@ func (w *World) Apply(e Event, instant bool) {
 			return
 		}
 		delete(w.calls, e.CallID)
+		ref.agent.calls[ref.idx].done = true
+		ref.agent.open = slices.DeleteFunc(ref.agent.open, func(i int) bool { return i == ref.idx })
 		if e.Lines > 0 {
 			w.puff(ref.agent, ref.idx, min(1+e.Lines/25, 24), now)
 		}
@@ -256,7 +279,7 @@ func (w *World) Apply(e Event, instant bool) {
 			for i := 0; i < 9; i++ {
 				w.pulses = append(w.pulses, pulse{agent: a, file: -1, start: now + float64(i)*0.05, dur: reportFor - 0.4})
 			}
-			a.Parent.Flash = now + reportFor - 0.4
+			w.launcher(a).Flash = now + reportFor - 0.4
 		}
 
 	case EvFail:
@@ -286,12 +309,18 @@ func (w *World) spawn(e Event, now float64) {
 	a := &Agent{
 		ID: e.Agent, Type: e.AgentType, Desc: e.Desc, Parent: parent, Color: col,
 		Born: now, Flash: now + travel, LabelAt: now + travel*0.6, LastEvent: e.T, Started: e.T,
-		fans: map[int]*fan{},
+		since: w.Now, wroteAt: longAgo, fans: map[int]*fan{},
 	}
 	a.NX, a.NY = w.place()
-	n := len(w.Agents)
-	a.shape = (n + n/shapes) % shapes
-	a.spin, a.flat = w.rng.Float64()*2*math.Pi, 0.72+0.28*w.rng.Float64()
+	a.shape = w.shapeFor(e.AgentType)
+	a.phase, a.vary = w.rng.Float64()*20, w.rng.Float64()
+	switch lean := w.rng.Float64()*2 - 1; a.shape {
+	case shapeCircuit: // its angles stay right
+	case shapeJelly, shapeGlobe:
+		a.tilt = lean * 0.4
+	default:
+		a.tilt = lean * math.Pi
+	}
 	a.Color = tint(col, w.rng.Float64()*44-22)
 	w.byID[e.Agent] = a
 	if e.CallID != "" {
@@ -361,11 +390,16 @@ func (w *World) say(t time.Time, a *Agent, text string, err bool) {
 func (w *World) Step(dt float64) {
 	w.Now += dt
 	k := 1 - math.Exp(-dt*4)
+	w.room += (w.roomFor() - w.room) * k
 	w.Main.size += (float64(len(w.Main.calls)) - w.Main.size) * k
 	for _, a := range w.Agents {
 		a.size += (float64(len(a.calls)) - a.size) * k
 		if a.State == Working {
-			a.spin += dt * 0.12
+			pace := 0.5
+			if _, ok := w.thinking(a); ok {
+				pace = 1
+			}
+			a.phase += dt * pace
 		}
 	}
 	live := w.pulses[:0]
@@ -377,8 +411,13 @@ func (w *World) Step(dt float64) {
 	w.pulses = live
 }
 
+func (w *World) roomFor() float64 {
+	return math.Max(0.6, math.Min(1, math.Sqrt(14/float64(max(1, len(w.Agents))))))
+}
+
 // Settle finishes gradual growth after history was loaded.
 func (w *World) Settle() {
+	w.room = w.roomFor()
 	for _, a := range append([]*Agent{w.Main}, w.Agents...) {
 		a.size = float64(len(a.calls))
 	}
@@ -431,36 +470,58 @@ func (w *World) hub(a *Agent) (float64, float64) {
 // radius of an agent's cluster, relative to half the short side of the screen.
 func (w *World) radius(a *Agent) float64 {
 	r := 0.055 + 0.021*math.Sqrt(a.size)
+	if a != w.Main {
+		r = math.Min(0.11+0.021*math.Sqrt(a.size), 0.3) * w.room
+	}
 	if a == w.Main {
 		return math.Min(r*1.6, 0.42)
 	}
-	r = math.Min(r, 0.27)
 	switch a.State {
 	case Done:
 		r *= 1 - 0.2*easeOut((w.Now-a.EndedAt-reportFor)/2)
 	case Failed:
-		r *= 1 + 1.2*easeOut((w.Now-a.EndedAt)/failFor)
+		r *= 1 + 0.35*easeOut((w.Now-a.EndedAt)/failFor)
 	}
 	return r
 }
 
-// callPos is a call's offset from its hub.
-func (w *World) callPos(a *Agent, i int) (float64, float64) {
-	x, y := layoutCall(a.shape, i, a.size)
-	r := w.radius(a) * easeOut((w.Now-a.calls[i].born)/0.5)
-	if a == w.Main {
-		return x * r, y * r
-	}
-	y *= a.flat
-	sin, cos := math.Sincos(a.spin)
+func (w *World) form(a *Agent) form {
+	return form{shape: a.shape, n: a.size, ph: a.phase, vary: a.vary}
+}
+
+// turned puts a point of a's shape in place, as an offset from its hub.
+func (w *World) turned(a *Agent, x, y float64) (float64, float64) {
+	r := w.radius(a) * easeOut((w.Now-a.Born)/travel)
+	sin, cos := math.Sincos(a.tilt)
 	return (x*cos - y*sin) * r, (x*sin + y*cos) * r
 }
 
+// callPos is a call's offset from its hub.
+func (w *World) callPos(a *Agent, i int) (float64, float64) {
+	x, y, _ := w.form(a).call(i)
+	return w.turned(a, x, y)
+}
+
+// thinking is for how long an agent has been between two steps, in seconds.
+// The logs say when an agent thinks, but not what.
+func (w *World) thinking(a *Agent) (float64, bool) {
+	for _, i := range a.open {
+		if !a.calls[i].done {
+			return 0, false
+		}
+	}
+	t := w.Now - a.since
+	if a.State != Working || a.Idle || a.LastEvent.IsZero() || a == w.Main && t > 120 {
+		return 0, false
+	}
+	return t, true
+}
+
 func (w *World) dustPos(a *Agent, d *dust) (float64, float64) {
-	x, y, spread := 0.0, 0.0, 0.16
+	x, y, spread := 0.0, 0.0, 0.13
 	if d.call >= 0 {
 		x, y = w.callPos(a, d.call)
-		spread = 0.07 // close to the call, so the cluster keeps its shape
+		spread = 0.05 // close to the call, so the cluster keeps its shape
 	}
 	m := w.radius(a) * spread * easeOut((w.Now-d.born)/0.7)
 	return x + d.dx*m, y + d.dy*m

@@ -5,12 +5,13 @@
 ![A network growing as Claude launches agents](docs/network.gif)
 
 Run it in a second terminal, next to Claude Code. Your project sits in the
-middle. Each subagent Claude launches grows its own cluster around it, and lines
-show which files it is working on.
+middle. Each subagent Claude launches grows its own cluster around it, in the
+shape of its type, and lines show which files it is working on.
 
 - **Watch live**, or replay any past session at the speed you like
 - **Open an agent** to see its task, every step it took and its report
 - **Talk to it** while it works, without interrupting the others
+- **Clear away** agents that are done, one at a time or all at once
 - **Private**: it reads local files, has no telemetry and makes no network connections
 
 ## Setup
@@ -105,6 +106,19 @@ step and answers in the same panel.
 Approvals still belong in the Claude Code window: Claude doesn't accept a
 message from here as permission for something.
 
+## Clear away old agents
+
+Long sessions collect finished agents. Open one and click `× delete`, or press
+`x`: the view flies out and its cluster falls apart. `× delete … unused agents`
+under the list, or `X`, clears all that have finished or failed.
+
+![Deleting one agent, then all unused ones](docs/delete.gif)
+
+They stay away when you start `claude-net` again, but nothing is lost: this only
+changes the picture, never Claude Code's own logs, and `claude-net replay` still
+shows everyone. An agent that is given new work comes back by itself. One that is
+still working can't be deleted; after 10 minutes of silence it counts as finished.
+
 ## Reading the picture
 
 ![The whole network with the agent list](docs/network.png)
@@ -114,14 +128,38 @@ message from here as permission for something.
 | Grey web in the middle | Your project: files, folders, and files that mention each other |
 | White hub | The main Claude session |
 | Coloured hub | A subagent. Same type, similar colour; bigger means more tokens written |
-| Dots around a hub | Its steps, such as reading a file or running a command |
+| Shape of a cluster | The type of agent, see below |
+| Dots in a cluster | Its steps, such as reading a file or running a command |
 | Lines to the middle | The files it touched last |
 | Bigger file dot | More than one agent touched that file |
-| Turning cluster | Still working |
-| Faded cluster | Finished |
+| Moving cluster | Still working |
+| Still, faded cluster | Finished |
 | Red | Something failed |
 
-The shapes have no meaning. They only help you tell agents apart.
+Each type of agent has its own shape, chosen by its name:
+
+| Shape | Types such as |
+|---|---|
+| Radar | tester, reviewer, security-auditor |
+| Circuit | developer, backend |
+| Jellyfish | artist, frontend |
+| Crystal | designer, Plan |
+| Helix | writer, composer |
+| Globe | Explore, research |
+
+Other types get a shape that is still free. With more than six types, some share one.
+
+What a working agent is doing shows in how it moves:
+
+| You see | It is |
+|---|---|
+| Sparks running into a breathing hub | Thinking; the longer, the more sparks |
+| A bolt out of the hub | Starting a step |
+| A blinking dot with a small spinner | Waiting for that step to finish |
+| Rings spreading from the hub | Writing text |
+| A red crack and a glitch | Hit by a failed step |
+
+Claude Code's logs say when an agent is between two steps, not what it thinks.
 
 ## Keys
 
@@ -130,6 +168,8 @@ The shapes have no meaning. They only help you tell agents apart.
 | `↑` `↓` or click | Pick an agent |
 | `enter` or click again | Open it |
 | `m` | Write to it: `enter` sends, `shift+enter` starts a new line |
+| `x` | Delete it from the network, once it has finished |
+| `X` | Delete all unused agents |
 | `u` `d` or mouse wheel | Scroll its history |
 | `esc` | Back |
 | `l` | Show or hide the list |
@@ -166,6 +206,7 @@ The shapes have no meaning. They only help you tell agents apart.
 
 - Reads session logs in `~/.claude/projects` and the files of your project.
 - Writes messages to `~/.claude-net/mail`, readable only by you and removed once read.
+- Remembers which agents you deleted in `~/.claude-net/deleted`.
 - Any program running as you, including an agent with shell access, can also send
   messages to connected sessions. Connect only the projects where you need it.
 

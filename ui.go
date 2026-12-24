@@ -41,6 +41,7 @@ type UI struct {
 
 	rows     map[int]string // screen row -> agent id, from the last draw
 	hubs     []hubHit
+	buttons  []button
 	logX     int // left edge of the open log, or -1
 	listEdge int
 
@@ -48,6 +49,35 @@ type UI struct {
 		key   string
 		lines []logLine
 	}
+}
+
+// button is a clickable label from the last draw, standing for a key.
+type button struct {
+	x0, x1, y int
+	key       string
+}
+
+// addButton draws a button and returns the column after it.
+func (u *UI) addButton(c *Canvas, x, y int, label, key string, col RGB) int {
+	end := c.print(x, y, label, col)
+	u.buttons = append(u.buttons, button{x, end, y, key})
+	return end
+}
+
+// press runs the button at a cell, if there is one.
+func (u *UI) press(x, y int, w *World) bool {
+	for _, b := range u.buttons {
+		if y != b.y || x < b.x0 || x >= b.x1 {
+			continue
+		}
+		if b.key == "X" {
+			u.removeUnused(w)
+		} else {
+			u.removeOne(w)
+		}
+		return true
+	}
+	return false
 }
 
 type hubHit struct {
@@ -63,7 +93,7 @@ func order(w *World) []*Agent {
 	out := []*Agent{w.Main}
 	for _, working := range []bool{true, false} {
 		for i := len(w.Agents) - 1; i >= 0; i-- {
-			if a := w.Agents[i]; (a.State == Working) == working {
+			if a := w.Agents[i]; (a.State == Working) == working && !a.leaving {
 				out = append(out, a)
 			}
 		}
@@ -75,7 +105,10 @@ func (u *UI) selected(w *World) *Agent {
 	if !u.Picked {
 		return nil
 	}
-	return w.byID[u.ID]
+	if a := w.byID[u.ID]; a != nil && !a.leaving && !a.gone {
+		return a
+	}
+	return nil
 }
 
 func (u *UI) pick(id string) {
@@ -315,6 +348,10 @@ func (u *UI) handle(in input, w *World, width int) bool {
 			}
 			u.Writing, u.Open, u.follow = true, true, true
 		}
+	case "x":
+		u.removeOne(w)
+	case "X":
+		u.removeUnused(w)
 	case "l":
 		if u.listShown(width) {
 			u.List = -1
@@ -340,7 +377,9 @@ func (u *UI) handle(in input, w *World, width int) bool {
 			u.move(w, d/3)
 		}
 	case "click":
-		u.click(in.x, in.y)
+		if !u.press(in.x, in.y, w) {
+			u.click(in.x, in.y)
+		}
 	default:
 		return false
 	}
@@ -352,6 +391,8 @@ func (u *UI) write(in input, w *World) {
 	switch in.key {
 	case "esc":
 		u.Writing = false // the draft stays for next time
+	case "click":
+		u.press(in.x, in.y, w)
 	case "pgup":
 		u.scroll(-max(1, u.page-2))
 	case "pgdn":
@@ -640,6 +681,9 @@ func drawList(c *Canvas, w *World, u *UI, top, bottom int) {
 		hint = "↑↓ pick  esc close  m message"
 	}
 	c.print(1, bottom-1, hint, glow(textDim, 0.8))
+	if n := len(w.unused()); n > 0 && bottom-top > 5 {
+		u.addButton(c, 1, bottom-2, "× delete "+unusedAgents(n)+" (X)", "X", glow(crimson, 0.85))
+	}
 
 	list := order(w)
 	first, room := top+1, bottom-top-3
@@ -760,7 +804,12 @@ func drawLog(c *Canvas, w *World, u *UI, a *Agent, x0, x1, top, bottom int) {
 		state = "idle"
 	}
 	c.print(x, top, mark, mc)
-	c.print(x+2, top, trunc(strings.TrimSpace(a.Type+"  "+a.Desc), wd-2), a.Color)
+	title := wd - 2
+	if label := "× delete (x)"; u.Open && u.selected(w) == a && a != w.Main && a.State != Working && wd >= 30 { // not while it slides away
+		title -= utf8.RuneCountInString(label) + 2
+		u.addButton(c, x+wd-utf8.RuneCountInString(label), top, label, "x", glow(crimson, 0.85))
+	}
+	c.print(x+2, top, trunc(strings.TrimSpace(a.Type+"  "+a.Desc), title), a.Color)
 	sc := orange
 	if a.State == Failed {
 		sc = crimson

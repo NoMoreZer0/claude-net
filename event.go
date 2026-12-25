@@ -37,12 +37,20 @@ type Event struct {
 	Tool, Label string
 	Paths       []string // absolute paths the call names
 	Explicit    bool     // Paths come from a file argument, not from scanning a command
+	Changes     []change // files the call writes to
 	Lines       int
 	Err         bool
+	Ran         bool // for EvResult: the call was carried out, even if it failed
 	Tokens      int
 	Text        string // full multi-line text: a task, prose, a report, an error
 
 	AgentType, Desc string
+}
+
+// change is a file that a call writes to, moves or deletes.
+type change struct {
+	path string // absolute
+	sure bool   // an edit tool names it; from a shell command it is a guess
 }
 
 type agentMeta struct {
@@ -181,7 +189,8 @@ func (p *parser) parse(line []byte) []Event {
 				continue
 			}
 			label, paths, explicit := describe(b.Name, b.Input, p.cwd)
-			add(Event{Kind: EvCall, CallID: b.ID, Tool: toolName(b.Name), Label: label, Paths: paths, Explicit: explicit})
+			add(Event{Kind: EvCall, CallID: b.ID, Tool: toolName(b.Name), Label: label, Paths: paths, Explicit: explicit,
+				Changes: changesOf(b.Name, b.Input, p.cwd)})
 		case "tool_result":
 			name := p.tools[b.ToolUseID]
 			switch {
@@ -206,6 +215,8 @@ func (p *parser) parse(line []byte) []Event {
 			if b.IsError {
 				e.Text = trunc(cleanText(resultText(b.Content)), 600)
 			}
+			// A command that ran and then failed may have changed files before that.
+			e.Ran = !b.IsError || strings.HasPrefix(e.Text, "Exit code")
 			add(e)
 		}
 	}
@@ -320,6 +331,29 @@ func describe(tool string, in map[string]any, cwd string) (label string, paths [
 		label = str("description")
 	}
 	return clean(label), paths, explicit
+}
+
+// changesOf lists the files a call will change if it succeeds.
+func changesOf(tool string, in map[string]any, cwd string) []change {
+	key := "file_path"
+	switch tool {
+	case "Bash":
+		cmd, _ := in["command"].(string)
+		var out []change
+		for _, p := range shellChanges(cmd, cwd) {
+			out = append(out, change{path: p})
+		}
+		return out
+	case "NotebookEdit":
+		key = "notebook_path"
+	case "Edit", "MultiEdit", "Write":
+	default:
+		return nil
+	}
+	if f, _ := in[key].(string); f != "" {
+		return []change{{absPath(f, cwd), true}}
+	}
+	return nil
 }
 
 func absPath(p, cwd string) string {

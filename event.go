@@ -26,6 +26,8 @@ const (
 	EvText // the agent writing prose
 	EvMail // a message sent from claude-net arriving
 	EvIdle // the main session ended its turn
+
+	EvConflict // two agents changed the same file; no log says so, the world finds out
 )
 
 type Event struct {

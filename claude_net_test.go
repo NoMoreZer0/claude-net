@@ -135,6 +135,29 @@ func TestRepoFindAndCollapse(t *testing.T) {
 	}
 }
 
+func TestNodeFor(t *testing.T) {
+	w := newWorld(testRepo())
+	for _, c := range []struct {
+		path string
+		grow bool
+		want string
+	}{
+		{"/p/a.go", false, "a.go"},
+		{"/p/src/new.go", false, ""}, // it could be any word of a command
+		{"/p/src/new.go", true, "src/new.go"},
+		{"/p", true, ""},
+		{"/etc/hosts", true, ""},
+	} {
+		got := ""
+		if n, ok := w.nodeFor(c.path, c.grow); ok {
+			got = w.Repo.Nodes[n].Path
+		}
+		if got != c.want {
+			t.Errorf("%s: got %q want %q", c.path, got, c.want)
+		}
+	}
+}
+
 func ev(k Kind, agent, call string) Event {
 	return Event{Kind: k, Agent: agent, CallID: call, T: time.Unix(1, 0), AgentType: "t"}
 }

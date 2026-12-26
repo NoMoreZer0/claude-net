@@ -132,9 +132,15 @@ still working can't be deleted; after 10 minutes of silence it counts as finishe
 | Dots in a cluster | Its steps, such as reading a file or running a command |
 | Lines to the middle | The files it touched last |
 | Bigger file dot | More than one agent touched that file |
+| Yellow ring and `!` | Two agents changed this file while both were working |
 | Moving cluster | Still working |
 | Still, faded cluster | Finished |
 | Red | Something failed |
+
+A conflict says "edited" when an agent used an edit tool, and "probably edited"
+when it was read out of a shell command. Changes made inside scripts, by names
+with wildcards or variables, and to whole folders are not noticed. Deleting
+either agent clears the mark.
 
 Each type of agent has its own shape, chosen by its name:
 

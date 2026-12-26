@@ -2,10 +2,13 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // sec puts an event at a second of the session.
@@ -18,6 +21,7 @@ func changeEvents(s int, agent, path string, sure bool) []Event {
 	id := fmt.Sprint(agent, s, path)
 	call, done := ev(EvCall, agent, id), ev(EvResult, agent, id)
 	call.Changes, done.Ran = []change{{path, sure}}, true
+	call.Paths, call.Explicit = []string{path}, sure
 	return []Event{sec(s, call), sec(s, done)}
 }
 
@@ -293,6 +297,295 @@ func TestDeletingClearsConflicts(t *testing.T) {
 		w.Apply(sec(20, ev(EvCall, id, "more")), false)
 		if got := clashText(w); got != "a.go x5>y9" {
 			t.Errorf("%s is back: %q", id, got)
+		}
+	}
+}
+
+// screen is the text on a canvas, one line per row, without the dots.
+func screen(c *Canvas) []string {
+	var rows []string
+	for y := 0; y < c.H; y++ {
+		var b strings.Builder
+		for _, p := range c.text[y*c.W : (y+1)*c.W] {
+			if p.isText {
+				b.WriteRune(p.r)
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		rows = append(rows, b.String())
+	}
+	return rows
+}
+
+// colorOf is the colour of some text in a row, black if it isn't there.
+func colorOf(c *Canvas, y int, text string) RGB {
+	i := strings.Index(screen(c)[y], text)
+	if i < 0 {
+		return RGB{}
+	}
+	return c.text[y*c.W+utf8.RuneCountInString(screen(c)[y][:i])].fg
+}
+
+// onMap is the text between the header and the bottom lines, which name the
+// files as well.
+func onMap(c *Canvas) string {
+	return strings.Join(screen(c)[1:max(1, c.H-tickerRows)], "\n")
+}
+
+func TestConflictOnScreen(t *testing.T) {
+	for _, c := range []struct {
+		steps, header string
+		names         []string
+	}{
+		{"x edits 5", "", nil},
+		{"x edits 5, y edits 9", "   1 conflict   ", []string{"! a.go"}},
+		{"x edits 5, y edits 9, x edits 10 /p/src/b.go, y edits 11 /p/src/b.go", "   2 conflicts   ", []string{"! a.go", "! b.go"}},
+	} {
+		w := play(testRepo(), c.steps)
+		w.Settle()
+		cv := newCanvas(200, 50)
+		draw(cv, w, Status{Mode: "LIVE"}, &UI{follow: true})
+		if c.header == "" && strings.Contains(strings.Join(screen(cv), "\n"), "conflict") {
+			t.Errorf("%s: there is none to speak of", c.steps)
+		}
+		if !strings.Contains(screen(cv)[0], c.header) {
+			t.Errorf("%s: header %q", c.steps, screen(cv)[0])
+		}
+		if n := strings.Count(onMap(cv), "! "); n != len(c.names) {
+			t.Errorf("%s: %d names on the map", c.steps, n)
+		}
+		for _, name := range c.names {
+			if !strings.Contains(onMap(cv), name+" ") {
+				t.Errorf("%s: %q is not on the map", c.steps, name)
+			}
+		}
+		if c.names != nil && (colorOf(cv, 0, c.header[3:]) != yellow || colorOf(cv, cv.H-1, "! ") != yellow) {
+			t.Errorf("%s: it should be yellow at the top and at the bottom", c.steps)
+		}
+	}
+}
+
+func TestConflictNamesAreLimited(t *testing.T) {
+	var files []string
+	for i := 0; i < 7; i++ {
+		files = append(files, fmt.Sprintf("dir%d/f%d.go", i, i))
+	}
+	repo := buildRepo("/p", files)
+	repo.layout()
+	w := play(repo, "z starts 1, x says 2")
+	for i, f := range files {
+		changeFile(w, 10+i*2, "x", "/p/"+f, true)
+		changeFile(w, 11+i*2, "y", "/p/"+f, true)
+	}
+	changeFile(w, 40, "z", "/p/dir6/f6.go", true) // a third agent at the same file
+	w.Settle()
+	c := newCanvas(200, 50)
+	draw(c, w, Status{}, &UI{follow: true})
+	if n := len(w.clashes()); n != 9 {
+		t.Fatalf("%d conflicts", n)
+	}
+	got := strings.Count(onMap(c), "! f")
+	if got < 1 || got > 5 {
+		t.Errorf("%d names", got)
+	}
+	for _, old := range []string{"! f0.go", "! f1.go"} {
+		if strings.Contains(onMap(c), old) {
+			t.Errorf("%s should make way for later ones", old)
+		}
+	}
+	if n := strings.Count(onMap(c), "! f6.go"); n != 1 {
+		t.Errorf("the file of three agents is named %d times", n)
+	}
+}
+
+// neighbours has five files in conflict that lie close together, as those of a
+// deep folder do in a big project.
+func neighbours() *World {
+	var files []string
+	for i := 0; i < 90; i++ {
+		files = append(files, fmt.Sprintf("dir%d/part%d/x%d.go", i%6, i%18, i))
+	}
+	for i := 0; i < 5; i++ {
+		files = append(files, fmt.Sprintf("src/ui/shared/f%d.go", i))
+	}
+	repo := buildRepo("/p", files)
+	repo.layout()
+	w := play(repo, "x says 2")
+	for i, f := range files[90:] {
+		changeFile(w, 10+i, "x", "/p/"+f, true)
+		changeFile(w, 20+i, "y", "/p/"+f, true)
+	}
+	w.Settle()
+	return w
+}
+
+// mapView is a view of the map alone, moved by some dots.
+func mapView(w *World, dx, dy float64) *view {
+	return &view{c: newCanvas(200, 50), w: w, cx: 200 + dx, cy: 100 + dy, hw: 200, hh: 100, unit: 100, cam: camera{0, 0, 1}, x1: 200}
+}
+
+// everyPlace has all the places in a cell, each rounded down and up.
+func everyPlace(check func(dx, dy float64)) {
+	for i := 0; i < 32; i++ {
+		check(float64(i%4/2)+float64(i%2)*0.6, float64(i/8)+float64(i/4%2)*0.6)
+	}
+}
+
+func TestConflictNamePlaces(t *testing.T) {
+	w := play(testRepo(), "x edits 5, y edits 9")
+	var taken [][4]int
+	for _, want := range []string{"right", "left", "below", "above", "nowhere"} {
+		v, got := mapView(w, 0, 0), "nowhere"
+		v.occupied = append(v.occupied, taken...)
+		v.conflictNames()
+		fx, fy := v.file(w.clashes()[0].node)
+		for y, row := range screen(v.c) {
+			x := strings.Index(row, "! a.go")
+			switch {
+			case x < 0:
+				continue
+			case y > int(fy)/4:
+				got = "below"
+			case y < int(fy)/4:
+				got = "above"
+			case x > int(fx)/2:
+				got = "right"
+			default:
+				got = "left"
+			}
+			taken = append(taken, [4]int{x, y, x + 6, y + 1})
+		}
+		if got != want {
+			t.Errorf("got %s want %s", got, want)
+		}
+	}
+}
+
+func TestLongNameIsCut(t *testing.T) {
+	long := strings.Repeat("abcdefghi_", 5)
+	v := mapView(play(testRepo(), "x edits 5 /p/"+long+".go, y edits 9 /p/"+long+".go"), 0, 0)
+	v.conflictNames()
+	if got := strings.TrimSpace(onMap(v.c)); got != "! "+long[:23]+"…" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestNamesStayReadable(t *testing.T) {
+	name := regexp.MustCompile(`! f\d\.go`)
+	check := func(v *view) {
+		v.core()
+		v.conflictNames()
+		text := onMap(v.c)
+		if n := len(name.FindAllString(text, -1)); n == 0 || n != strings.Count(text, "!") {
+			t.Fatalf("%d names, %d of them whole, when moved by %v, %v dots", strings.Count(text, "!"), n, v.cx-200, v.cy-100)
+		}
+		for i, p := range v.c.text {
+			if p.isText && v.c.bits[lHot][i] != 0 {
+				t.Fatalf("%q hides a ring when moved by %v, %v dots", p.r, v.cx-200, v.cy-100)
+			}
+		}
+	}
+	crowd, one, same := neighbours(), play(testRepo(), "x edits 5 /p/f0.go, y edits 9 /p/f0.go"), neighbours()
+	for _, c := range same.conflicts { // as files are that have no dot of their own
+		c.node = same.conflicts[0].node
+	}
+	everyPlace(func(dx, dy float64) {
+		check(mapView(crowd, dx, dy))
+		check(mapView(same, dx, dy))
+		v := mapView(one, dx, dy) // too narrow for a name beside its ring
+		x, _ := v.file(one.conflicts[0].node)
+		v.x0, v.x1 = int(x)/2-6, int(x)/2+7
+		check(v)
+	})
+}
+
+// A cell shows only its top layer, so a ring could hide the dot inside of it.
+func TestRingShowsItsFile(t *testing.T) {
+	unknown := play(testRepo(), "x says 2") // read out of commands, and never touched
+	changeFile(unknown, 5, "x", "/p/new.go", false)
+	changeFile(unknown, 9, "y", "/p/new.go", false)
+	for _, w := range []*World{neighbours(), unknown} {
+		everyPlace(func(dx, dy float64) {
+			v := mapView(w, dx, dy)
+			v.core()
+			shown := func(fx, fy float64) RGB { // the colour of a dot, black if there is none
+				x, y := int(math.Round(fx)), int(math.Round(fy))
+				c := v.c.at(y/4*v.c.W + x/2)
+				if c.r < 0x2800 || uint8(c.r-0x2800)&brailleBit[y%4][x%2] == 0 {
+					return RGB{}
+				}
+				return c.fg
+			}
+			for _, f := range w.clashes() {
+				x, y := v.file(f.node)
+				if shown(x, y) == (RGB{}) {
+					t.Errorf("the dot of %s is hidden at %v, %v", f.path, x, y)
+				}
+				if shown(x+ringSize, y) != yellow {
+					t.Errorf("%s has no ring at %v, %v", f.path, x, y)
+				}
+			}
+		})
+	}
+}
+
+func TestConflictInHistory(t *testing.T) {
+	w := play(testRepo(), "x edits 5, y edits 9")
+	w.Settle()
+	c, u := newCanvas(200, 50), &UI{Picked: true, ID: "y", Open: true, follow: true}
+	for _, s := range []int{5, 11} { // y does nothing in between, but its history changes
+		if s != 5 {
+			changeFile(w, s, "x", "/p/a.go", true)
+		}
+		draw(c, w, Status{}, u)
+		want := "another t edited it " + time.Unix(int64(s), 0).Local().Format("15:04:05")
+		if !strings.Contains(onMap(c), want) {
+			t.Errorf("%q is not in the open history", want)
+		}
+	}
+}
+
+func TestConflictDrawsAtAnySize(t *testing.T) {
+	w := play(testRepo(), "x edits 5, y edits 9, x edits 10 /p/src/b.go, y edits 11 /p/src/b.go")
+	w.Settle()
+	named := 0
+	drawAnySize(w, func(c *Canvas, u *UI) {
+		for _, row := range strings.Split(onMap(c), "\n") {
+			r := []rune(row)
+			if u.logX >= 0 && u.logX < len(r) {
+				r = r[:u.logX] // the history beside the map wraps its lines
+			}
+			s := string(r)
+			whole := strings.Count(s, "! a.go") + strings.Count(s, "! b.go")
+			if strings.Count(s, "!") != whole {
+				t.Fatalf("%dx%d: something covers a name: %q", c.W, c.H, s)
+			}
+			named += whole
+		}
+	})
+	if named == 0 {
+		t.Fatal("no name was ever drawn, so this test proves nothing")
+	}
+}
+
+func TestConflictTextIsSafe(t *testing.T) {
+	bad := "\x1b]0;T\a\u009b2J\u202e\u200b\u0301字"
+	w := play(testRepo(), "x says 2")
+	changeFile(w, 5, "x", "/p/"+bad, true)
+	changeFile(w, 9, "y", "/p/"+bad, true)
+	w.Settle()
+	for _, open := range []bool{false, true} { // on the map, then in the history
+		c := newCanvas(200, 50)
+		draw(c, w, Status{}, &UI{Picked: open, ID: "y", Open: open, follow: true})
+		if !strings.Contains(onMap(c), "! ]0;T2J") || !strings.Contains(strings.Join(screen(c)[c.H-tickerRows:], ""), "0;T") {
+			t.Fatal("the name isn't on screen, so this test proves nothing")
+		}
+		out := c.flush()
+		for _, r := range []string{"\x1b]", "\a", "\u009b", "\u202e", "\u200b", "\u0301", "字"} {
+			if strings.Contains(out, r) {
+				t.Errorf("%q reached the terminal", r)
+			}
 		}
 	}
 }

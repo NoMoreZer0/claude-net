@@ -190,6 +190,14 @@ func TestDrawAnySize(t *testing.T) {
 	e.Paths, e.Explicit = []string{"/p/a.go", "/p/new.go", "/etc/hosts"}, true
 	w.Apply(e, false)
 	w.Apply(Event{Kind: EvTokens, Agent: "x", Tokens: 1e6}, false)
+	drawAnySize(w, func(*Canvas, *UI) {})
+	w.Apply(ev(EvFail, "x", ""), false)
+	w.Step(0.3)
+	draw(newCanvas(80, 24), w, Status{}, &UI{})
+}
+
+// drawAnySize draws a world on screens of many sizes, also with agent x open.
+func drawAnySize(w *World, check func(*Canvas, *UI)) {
 	for i, s := range [][2]int{{1, 1}, {3, 9}, {20, 6}, {60, 5}, {400, 120}, {80, 24}, {1, 1}, {3, 9}, {45, 8}, {60, 7}, {400, 120}, {80, 24}} {
 		c := newCanvas(s[0], s[1])
 		u := &UI{List: 1, follow: true}
@@ -199,12 +207,10 @@ func TestDrawAnySize(t *testing.T) {
 		for i := 0; i < 40; i++ {
 			w.Step(0.05)
 			draw(c, w, Status{Mode: "LIVE"}, u)
+			check(c, u)
 			c.flush()
 		}
 	}
-	w.Apply(ev(EvFail, "x", ""), false)
-	w.Step(0.3)
-	draw(newCanvas(80, 24), w, Status{}, &UI{})
 }
 
 func TestFlushOnlyRedrawsChanges(t *testing.T) {

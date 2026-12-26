@@ -16,9 +16,10 @@ import (
 	"golang.org/x/term"
 )
 
-const usage = `claude-net: watch a Claude Code session as a network
+const usage = `claude-net: watch Claude Code sessions as a network
 
-  claude-net                     follow the session of the current folder live
+  claude-net                     follow the open sessions of the current folder live
+  claude-net all                 show every project that has an open session
   claude-net replay [session]    play a past session back
   claude-net list                list recent sessions
   claude-net frame [session]     print one still frame
@@ -28,7 +29,7 @@ const usage = `claude-net: watch a Claude Code session as a network
                                  message an agent without opening the view
 
 Options (before the session id):
-  -session ID    live: follow this session
+  -session ID    live: follow only this session
   -repo DIR      project to draw as the core (default: the session's folder)
   -speed N       replay speed (default 20)
   -idle N        replay: longest pause between events, seconds (default 0.8)
@@ -45,6 +46,9 @@ Keys and mouse
   l                show or hide the agent list
   space            pause               q       quit
   + and -          replay speed        r       restart the replay
+
+With claude-net all: arrows pick a project, enter or a click flies in, esc flies
+back out.
 `
 
 const (
@@ -129,6 +133,8 @@ func run(args []string) error {
 	switch cmd {
 	case "live":
 		return live(o)
+	case "all":
+		return all(o)
 	case "replay":
 		return replay(o)
 	case "frame":
@@ -247,7 +253,7 @@ func replay(o options) error {
 	}
 	p := &player{events: evs, speed: o.speed, idle: o.idle}
 	w := newWorld(repoFor(o, f.cwd()))
-	return loop(&UI{follow: true}, func(key string, dt float64) (*World, Status, error) {
+	return loop(&solo{u: &UI{follow: true}, next: func(key string, dt float64) (*World, Status, error) {
 		switch key {
 		case "+", "=":
 			p.speed = min(p.speed*1.5, 5000)
@@ -265,7 +271,7 @@ func replay(o options) error {
 			extra = "end · r to replay"
 		}
 		return w, Status{"REPLAY", w.Last.Sub(w.First), extra}, nil
-	})
+	}})
 }
 
 func live(o options) error {
@@ -289,7 +295,7 @@ func live(o options) error {
 		return err
 	}
 	var lastPoll, lastScan time.Time
-	return loop(p.u, func(_ string, dt float64) (*World, Status, error) {
+	return loop(&solo{u: p.u, next: func(_ string, dt float64) (*World, Status, error) {
 		now := time.Now()
 		if o.session == "" && now.Sub(lastScan) > time.Second {
 			lastScan = now
@@ -302,7 +308,7 @@ func live(o options) error {
 			}
 		}
 		return p.w, p.status(now), nil
-	})
+	}})
 }
 
 func frame(o options) error {
@@ -337,9 +343,44 @@ func frame(o options) error {
 	return nil
 }
 
-// loop owns the terminal: it calls tick every frame and draws the result. dt is
+// scene is what the terminal shows: one project, or all of them.
+type scene interface {
+	handle(in input, width int) bool // reports whether it was used
+	typing() bool                    // keys are text now, and no commands
+	tick(key string, dt, real float64) error
+	draw(c *Canvas, paused bool)
+}
+
+// solo shows one world. next brings it up to date.
+type solo struct {
+	u    *UI
+	w    *World
+	st   Status
+	next func(key string, dt float64) (*World, Status, error)
+}
+
+func (s *solo) handle(in input, width int) bool { return s.u.handle(in, s.w, width) }
+
+func (s *solo) typing() bool { return s.u.Writing || s.u.pasting }
+
+func (s *solo) tick(key string, dt, real float64) (err error) {
+	if s.w, s.st, err = s.next(key, dt); err == nil {
+		s.w.Step(dt)
+		s.u.advance(s.w, real)
+	}
+	return err
+}
+
+func (s *solo) draw(c *Canvas, paused bool) {
+	if paused {
+		s.st.Extra += "  PAUSED"
+	}
+	draw(c, s.w, s.st, s.u)
+}
+
+// loop owns the terminal: it lets a scene move on every frame and draws it. dt is
 // 0 while paused.
-func loop(u *UI, tick func(key string, dt float64) (*World, Status, error)) error {
+func loop(s scene) error {
 	in, out := int(os.Stdin.Fd()), int(os.Stdout.Fd())
 	if !term.IsTerminal(in) || !term.IsTerminal(out) {
 		return errors.New("needs an interactive terminal (for a still image use: claude-net frame)")
@@ -373,7 +414,6 @@ func loop(u *UI, tick func(key string, dt float64) (*World, Status, error)) erro
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 
 	var c *Canvas
-	var w *World
 	paused := false
 	last := time.Now()
 	t := time.NewTicker(time.Second / fps)
@@ -384,15 +424,15 @@ func loop(u *UI, tick func(key string, dt float64) (*World, Status, error)) erro
 		case <-quit:
 			return nil
 		case k, ok := <-keys:
-			if !ok || k.key == "\x03" || k.key == "q" && !u.Writing && !u.pasting {
+			if !ok || k.key == "\x03" || k.key == "q" && !s.typing() {
 				return nil
 			}
-			if w == nil || c == nil {
+			if c == nil {
 				continue
 			}
-			if k.key == " " && !u.Writing && !u.pasting {
+			if k.key == " " && !s.typing() {
 				paused = !paused
-			} else if !u.handle(k, w, c.W) {
+			} else if !s.handle(k, c.W) {
 				key = k.key
 			}
 		case <-t.C:
@@ -414,17 +454,10 @@ func loop(u *UI, tick func(key string, dt float64) (*World, Status, error)) erro
 		if paused {
 			dt = 0
 		}
-		var st Status
-		w, st, err = tick(key, dt)
-		if err != nil {
+		if err := s.tick(key, dt, real); err != nil {
 			return err
 		}
-		w.Step(dt)
-		u.advance(w, real)
-		if paused {
-			st.Extra += "  PAUSED"
-		}
-		draw(c, w, st, u)
+		s.draw(c, paused)
 		if _, err := os.Stdout.WriteString(c.flush()); err != nil {
 			return err
 		}

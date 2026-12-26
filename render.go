@@ -30,9 +30,22 @@ type view struct {
 	hw, hh   float64
 	unit     float64
 	cam      camera
-	x0, x1   int // columns the graph may use
+	x0, x1   int  // columns the graph may use
+	y0, y1   int  // rows that names may use
+	small    bool // in a tile there is only room for the names of main hubs
 	sel      *Agent
 	occupied [][4]int
+}
+
+// look aims at a world through columns x0 to x1 and rows y0 to y1.
+func look(c *Canvas, w *World, u *UI, x0, y0, x1, y1 int) *view {
+	v := &view{c: c, w: w, x0: x0, x1: x1, y0: y0, y1: y1, sel: u.selected(w), cam: u.camera(w)}
+	c.clip = [4]int{x0, y0, x1, y1}
+	v.cx, v.cy = float64(x0+x1), float64(y0+y1)*2
+	v.hw, v.hh = math.Max(1, float64(x1-x0)-1), float64(y1-y0)*2-1
+	v.unit = math.Max(1, math.Min(v.hw, v.hh))
+	w.Aspect = v.hw / math.Max(1, v.hh)
+	return v
 }
 
 func draw(c *Canvas, w *World, st Status, u *UI) {
@@ -41,18 +54,18 @@ func draw(c *Canvas, w *World, st Status, u *UI) {
 	if bottom-top < 6 {
 		top, bottom = 0, c.H
 	}
-	v := &view{c: c, w: w, x1: c.W, sel: u.selected(w)}
+	x0, x1 := 0, c.W
 	u.rows, u.hubs, u.logX, u.listEdge = map[int]string{}, nil, -1, 0
 	u.buttons = nil
-	list := top > 0 && c.W > listWidth+20 && u.listShown(c.W)
+	list := u.listFits(c.W, c.H)
 	if list {
-		v.x0, u.listEdge = listWidth, listWidth
+		x0, u.listEdge = listWidth, listWidth
 	}
 	graph := true
 	out, panelOf := u.panel(w)
 	panelW := 0
 	if out > 0 && panelOf != nil {
-		panelW = c.W - v.x0
+		panelW = c.W - x0
 		if c.W >= minSplit {
 			panelW = panelW * 45 / 100
 		} else if out >= 1 {
@@ -60,30 +73,14 @@ func draw(c *Canvas, w *World, st Status, u *UI) {
 		}
 		u.logX = c.W - int(math.Round(float64(panelW)*out))
 		if c.W >= minSplit {
-			v.x1 = u.logX
+			x1 = u.logX
 		}
 	}
-	v.cam = u.camera(w)
-	c.clip = [4]int{v.x0, top, v.x1, bottom}
-	v.cx, v.cy = float64(v.x0+v.x1), float64(top+bottom)*2
-	v.hw, v.hh = math.Max(1, float64(v.x1-v.x0)-1), float64(bottom-top)*2-1
-	v.unit = math.Max(1, math.Min(v.hw, v.hh))
-	w.Aspect = v.hw / math.Max(1, v.hh)
+	v := look(c, w, u, x0, top, x1, bottom)
+	v.y0, v.y1 = 1, c.H-tickerRows
 
 	if graph {
-		v.core()
-		for _, a := range w.Agents {
-			v.tether(a)
-		}
-		v.cluster(w.Main)
-		for _, a := range w.Agents {
-			v.cluster(a)
-		}
-		for _, p := range w.pulses {
-			v.pulse(p)
-		}
-		v.labels()
-		v.conflictNames()
+		v.graph()
 		if u.Open {
 			v.callNames(v.sel)
 		}
@@ -106,6 +103,24 @@ func draw(c *Canvas, w *World, st Status, u *UI) {
 		// No room for the panel: the box takes the bottom of the screen.
 		drawInput(c, w, u, v.sel, 1, max(1, c.W-2), c.H, 1)
 	}
+}
+
+// graph draws the project and everyone at work on it.
+func (v *view) graph() {
+	w := v.w
+	v.core()
+	for _, a := range w.Agents {
+		v.tether(a)
+	}
+	v.cluster(w.Main)
+	for _, a := range w.Agents {
+		v.cluster(a)
+	}
+	for _, p := range w.pulses {
+		v.pulse(p)
+	}
+	v.labels()
+	v.conflictNames()
 }
 
 func (v *view) at(nx, ny, ox, oy float64) (float64, float64) {
@@ -534,10 +549,14 @@ func (v *view) labels() {
 			list = append(list, a)
 		}
 	}
-	for i := len(w.Agents) - 1; i >= 0; i-- {
+	for i := len(w.Agents) - 1; i >= 0 && !v.small; i-- {
 		if a := w.Agents[i]; a != v.sel && a.Parent != nil {
 			list = append(list, a)
 		}
+	}
+	wide := 30
+	if v.small { // beside a hub in the middle
+		wide = max(0, min(wide, (v.x1-v.x0)/2-4))
 	}
 	// Labels must not sit on other working hubs either.
 	for _, a := range list {
@@ -552,7 +571,9 @@ func (v *view) labels() {
 			continue
 		}
 		head, sub := a.Type, a.Tool+" "+a.Label
-		if about := w.about(a); about != "" || a.Parent != nil {
+		if about := w.about(a); v.small && a.name() != "" {
+			head = a.name()
+		} else if about != "" || a.Parent != nil {
 			head += " · " + about
 		}
 		col := a.Color
@@ -569,7 +590,7 @@ func (v *view) labels() {
 		if a.State == Failed {
 			sc = crimson
 		}
-		head, sub = trunc(head, 30), trunc(sub, 30)
+		head, sub = trunc(head, wide), trunc(sub, wide)
 		if age < 0.4 {
 			sub = scramble(sub, age/0.4, int(w.Now*20))
 		}
@@ -661,7 +682,7 @@ func (v *view) callNames(a *Agent) {
 }
 
 func (v *view) free(b [4]int) bool {
-	if b[0] < v.x0 || b[2] > v.x1 || b[1] < 1 || b[3] > v.c.H-tickerRows {
+	if b[0] < v.x0 || b[2] > v.x1 || b[1] < v.y0 || b[3] > v.y1 {
 		return false
 	}
 	for _, o := range v.occupied {
@@ -692,10 +713,8 @@ func (v *view) hud(st Status, full bool) {
 		fc = crimson
 	}
 	item(fmt.Sprint(w.FailCnt), "failures", fc)
-	if n := len(w.clashes()); n == 1 {
-		v.c.print(x+3, 0, "1 conflict", yellow)
-	} else if n > 1 {
-		v.c.print(x+3, 0, fmt.Sprint(n, " conflicts"), yellow)
+	if n := len(w.clashes()); n > 0 {
+		v.c.print(x+3, 0, count(n, "conflict"), yellow)
 	}
 
 	n := len(w.Ticker)
@@ -735,6 +754,14 @@ func scramble(s string, t float64, seed int) string {
 		}
 	}
 	return string(r)
+}
+
+// count is a number of things: 1 session, 2 sessions.
+func count(n int, what string) string {
+	if n != 1 {
+		what += "s"
+	}
+	return fmt.Sprint(n, " ", what)
 }
 
 func human(n int) string {

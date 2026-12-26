@@ -81,12 +81,17 @@ func (w *World) middle(a *Agent) bool { return a == w.Main && w.apart < 0.5 }
 // about tells an agent from others of its type: its task or, when there are
 // several sessions, the title of one.
 func (w *World) about(a *Agent) string {
-	if a.Parent != nil {
+	switch {
+	case a.Parent != nil:
 		return a.Desc
+	case w.several():
+		return a.name()
 	}
-	if !w.several() {
-		return ""
-	}
+	return ""
+}
+
+// name is the title of a main hub's session, or else what it was asked first.
+func (a *Agent) name() string {
 	if a.title != "" {
 		return a.title
 	}

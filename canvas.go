@@ -157,6 +157,18 @@ func (c *Canvas) print(x, y int, s string, col RGB) int {
 	return x
 }
 
+// paste puts a smaller canvas on this one, over what is there.
+func (c *Canvas) paste(o *Canvas, x, y int) {
+	for row := 0; row < o.H; row++ {
+		from, to := row*o.W, (y+row)*c.W+x
+		for l := range c.bits {
+			copy(c.bits[l][to:to+o.W], o.bits[l][from:])
+			copy(c.cols[l][to:to+o.W], o.cols[l][from:])
+		}
+		copy(c.text[to:to+o.W], o.text[from:])
+	}
+}
+
 func (c *Canvas) at(i int) cell {
 	if c.text[i].isText {
 		return c.text[i]

@@ -9,6 +9,7 @@ middle. Each subagent Claude launches grows its own cluster around it, in the
 shape of its type, and lines show which files it is working on.
 
 - **Watch live**, or replay any past session at the speed you like
+- **See all your sessions at once**, across all your projects
 - **Open an agent** to see its task, every step it took and its report
 - **Talk to it** while it works, without interrupting the others
 - **Clear away** agents that are done, one at a time or all at once
@@ -90,6 +91,27 @@ flies in and its history opens beside it.
 
 ![Flying into one agent, then on to another](docs/zoom.gif)
 
+## Several sessions at once
+
+Run `claude-net` in a folder where several Claude Code sessions are open, and they
+share one map: each has its own hub, named after what it is working on, with its
+agents around it. New sessions join by themselves, and those you close leave. If
+two of them change the same file, it gets the same yellow mark as with agents.
+
+`claude-net all` shows every project that has an open session, side by side:
+
+```
+ ALL  3 projects   6 sessions   12 agents working   3 conflicts
+ notes  3 sessions · 3 conflicts · 5 working │ shop  1 session · 3 working
+```
+
+Pick one with the arrow keys and press `enter`, or click it, to fly in. Inside,
+everything works as it does with a single project. `esc` flies back out.
+
+A session counts as open while Claude Code is running it. One that Claude Code
+doesn't list as running counts for as long as it writes to its log, and 2 minutes
+longer.
+
 ## Talk to an agent
 
 Press `m`, type, press `enter`. The agent reads your message after its current
@@ -126,13 +148,13 @@ still working can't be deleted; after 10 minutes of silence it counts as finishe
 | On screen | Meaning |
 |---|---|
 | Grey web in the middle | Your project: files, folders, and files that mention each other |
-| White hub | The main Claude session |
+| White hub | The main Claude session. Further sessions have pale colours |
 | Coloured hub | A subagent. Same type, similar colour; bigger means more tokens written |
 | Shape of a cluster | The type of agent, see below |
 | Dots in a cluster | Its steps, such as reading a file or running a command |
 | Lines to the middle | The files it touched last |
 | Bigger file dot | More than one agent touched that file |
-| Yellow ring and `!` | Two agents changed this file while both were working |
+| Yellow ring and `!` | Two agents or sessions changed this file while both were working |
 | Moving cluster | Still working |
 | Still, faded cluster | Finished |
 | Red | Something failed |
@@ -177,7 +199,7 @@ Claude Code's logs say when an agent is between two steps, not what it thinks.
 | `x` | Delete it from the network, once it has finished |
 | `X` | Delete all unused agents |
 | `u` `d` or mouse wheel | Scroll its history |
-| `esc` | Back |
+| `esc` | Back, and with `claude-net all` out to all projects |
 | `l` | Show or hide the list |
 | `space` | Pause |
 | `+` `-` `r` | Replay: faster, slower, restart |
@@ -187,7 +209,8 @@ Claude Code's logs say when an agent is between two steps, not what it thinks.
 
 | Command | Does |
 |---|---|
-| `claude-net` | Follow the session in this folder |
+| `claude-net` | Follow the open sessions in this folder |
+| `claude-net all` | Show every project that has an open session |
 | `claude-net list` | List recent sessions |
 | `claude-net replay [session]` | Play a session back |
 | `claude-net connect` / `disconnect` | Turn messages on or off for this folder |
@@ -210,7 +233,10 @@ Claude Code's logs say when an agent is between two steps, not what it thinks.
 
 ## Security
 
-- Reads session logs in `~/.claude/projects` and the files of your project.
+- Reads session logs in `~/.claude/projects` and the files of your project, or
+  with `claude-net all` of every project that has an open session.
+- Reads which sessions are running from the `.json` files in `~/.claude/sessions`:
+  their ids and process numbers, nothing else.
 - Writes messages to `~/.claude-net/mail`, readable only by you and removed once read.
 - Remembers which agents you deleted in `~/.claude-net/deleted`.
 - Any program running as you, including an agent with shell access, can also send

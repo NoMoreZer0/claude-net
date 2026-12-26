@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +104,10 @@ func TestShellChangesWithoutAFolder(t *testing.T) {
 }
 
 func TestShellChangesOnBrokenInput(t *testing.T) {
+	limit := 400 * time.Millisecond
+	if info, ok := debug.ReadBuildInfo(); ok && slices.Contains(info.Settings, debug.BuildSetting{Key: "-race", Value: "true"}) {
+		limit *= 10 // everything takes longer then
+	}
 	many := ""
 	for i := 0; i < 199; i++ {
 		many += fmt.Sprint(" z", i)
@@ -120,7 +126,7 @@ func TestShellChangesOnBrokenInput(t *testing.T) {
 	} {
 		start := time.Now()
 		got := shellChanges(s, "/p")
-		if d := time.Since(start); d > time.Second {
+		if d := time.Since(start); d > limit {
 			t.Errorf("%.20q took %v", s, d)
 		}
 		if len(got) > 200 {

@@ -72,6 +72,8 @@ func TestShellChanges(t *testing.T) {
 		{`echo ${x:-'}'\}} > a.go`, "/p/a.go"},
 		{`rm 'my file.go' "файл.go" b\ c.go`, "/p/my file.go|/p/файл.go|/p/b c.go"},
 		{"sed -i 's/a/b/' \\\n  a.go", "/p/a.go"},
+		{strings.Repeat("echo x > log\n", 500) + "rm a.go", "/p/log|/p/a.go"},
+		{"rm " + strings.Repeat("dir/", 100) + "a.go", "/p/" + strings.Repeat("dir/", 100) + "a.go"},
 
 		// Structure
 		{`echo rm a.go # rm b.go`, ""},
@@ -100,6 +102,10 @@ func TestShellChangesWithoutAFolder(t *testing.T) {
 }
 
 func TestShellChangesOnBrokenInput(t *testing.T) {
+	many := ""
+	for i := 0; i < 199; i++ {
+		many += fmt.Sprint(" z", i)
+	}
 	for _, s := range []string{
 		`"`, `'`, `\`, "`", `>`, `>&`, `<`, `$`, `$(`, `$((`, `((`, `${`, `$'`, `)`, `cd`, `git`, `git -C`, `sed -i -e`, `mv`, `cp a.go`,
 		`cat <<`, "cat <<\n", "cat <<EOF\nrm a.go", `rm "a.go`, "rm \x00\xff",
@@ -107,6 +113,10 @@ func TestShellChangesOnBrokenInput(t *testing.T) {
 		strings.Repeat("(", 1e5), strings.Repeat("( ", 1e5), strings.Repeat("rm a ", 1e6), strings.Repeat("rm a ", 5e4),
 		strings.Repeat("a", 2e5), `"` + strings.Repeat("a", 2e5) + `"`,
 		strings.Repeat("cat <<E ", 3e4) + "\nx\n", strings.Repeat("`", 1e5), strings.Repeat("rm a\n", 2e4),
+		// Long paths, made over and over.
+		strings.Repeat("cd a;", 5e4) + "rm x", "cd /" + strings.Repeat("n", 24e4) + "; rm" + strings.Repeat(" a", 5e3),
+		"cd /" + strings.Repeat("n", 4000) + "; rm" + many + strings.Repeat(" z198", 5e4),
+		"cp" + strings.Repeat(" a", 1e4) + " /" + strings.Repeat("n", 1e5) + "/",
 	} {
 		start := time.Now()
 		got := shellChanges(s, "/p")

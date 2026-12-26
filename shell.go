@@ -15,6 +15,8 @@ import (
 const (
 	maxShell   = 256 << 10 // bytes of a command to read
 	maxChanges = 200       // files to report for one command
+	maxNames   = 2000      // names to look at in one command
+	maxPath    = 4096      // bytes; Linux takes no longer one
 	maxNesting = 20        // levels of $( and ${ inside each other
 )
 
@@ -50,6 +52,7 @@ type shellReader struct {
 	cmd     []word    // the simple command being read
 	targets []word    // files its output goes to
 	docs    []heredoc // bodies that start on the next line
+	names   int       // looked at so far
 	out     []string
 }
 
@@ -303,7 +306,7 @@ func (r *shellReader) end() {
 		name, args = filepath.Base(cmd[0].text), cmd[1:]
 	}
 	if name == "git" {
-		name, args, dir = gitCommand(args, dir)
+		name, args, dir = r.gitCommand(args, dir)
 	}
 	for _, w := range written(name, args) {
 		r.report(w, dir)
@@ -314,7 +317,7 @@ func (r *shellReader) end() {
 	switch name {
 	case "cd":
 		if _, to := split(args); len(to) == 1 {
-			r.dir = locate(to[0], r.dir)
+			r.dir = r.locate(to[0], r.dir)
 		} else {
 			r.dir = ""
 		}
@@ -324,7 +327,7 @@ func (r *shellReader) end() {
 }
 
 func (r *shellReader) report(w word, dir string) {
-	p := locate(w, dir)
+	p := r.locate(w, dir)
 	if p == "" || strings.HasPrefix(p, "/dev/") || len(r.out) >= maxChanges || slices.Contains(r.out, p) {
 		return
 	}
@@ -333,8 +336,12 @@ func (r *shellReader) report(w word, dir string) {
 
 // locate is the full path of what w names when used in dir, or "" when that
 // can't be told.
-func locate(w word, dir string) string {
+func (r *shellReader) locate(w word, dir string) string {
+	r.names++
 	if w.unknown || w.text == "" || w.text == "-" || dir == "" && !filepath.IsAbs(w.text) {
+		return ""
+	}
+	if len(dir)+len(w.text) > maxPath || r.names > maxNames { // a strange command could keep us busy for long
 		return ""
 	}
 	return absPath(w.text, dir)
@@ -368,7 +375,7 @@ func written(name string, args []word) []word {
 		if len(from) == 1 && !strings.HasSuffix(to.text, "/") && base != "." && base != ".." {
 			return append(out, to)
 		}
-		for _, f := range from { // into a folder
+		for _, f := range from[:min(len(from), maxChanges)] { // into a folder
 			out = append(out, word{filepath.Join(to.text, filepath.Base(f.text)), f.unknown || to.unknown})
 		}
 		return out
@@ -469,13 +476,13 @@ func inPlace(args []word, script, attached string) []word {
 
 // gitCommand gets past git's own options: it returns the subcommand, its
 // arguments and the folder it works in.
-func gitCommand(args []word, dir string) (string, []word, string) {
+func (r *shellReader) gitCommand(args []word, dir string) (string, []word, string) {
 	for len(args) > 0 && strings.HasPrefix(args[0].text, "-") {
 		flag := args[0].text
 		args = args[1:]
 		if len(args) > 0 && (flag == "-C" || flag == "-c") {
 			if flag == "-C" {
-				dir = locate(args[0], dir)
+				dir = r.locate(args[0], dir)
 			}
 			args = args[1:]
 		}

@@ -113,25 +113,55 @@ func (w *World) ended(session string) bool {
 		w.Main, w.Agents[next] = w.Agents[next], m
 	}
 	w.say(time.Now(), m, "session ended", false)
-	n := 0
+	last := 0.0
 	for _, a := range w.Agents {
-		if a.main() != m {
+		if a == m || a.main() != m {
 			continue
 		}
 		if a.State == Working {
 			a.State, a.EndedAt = Done, w.Now
 		}
-		if w.Remove(a, math.Min(maxWave, 0.12*float64(n))) {
-			n++
+		if w.Remove(a, math.Min(maxWave, 0.12*float64(len(m.crew)))) {
+			m.crew = append(m.crew, a)
 		}
+		last = math.Max(last, -a.left) // some may have been deleted just before
 	}
+	m.State, m.EndedAt = Done, w.Now
+	w.Remove(m, last+0.4) // it reels in the others
 	return true
 }
 
-// resume brings a session back that goes on after it had ended.
+// resume brings a session back that goes on after it had ended, with the agents
+// that left with it.
 func (w *World) resume(m *Agent) {
-	if m.leaving || m.gone {
-		m.State = Working
-		w.restore(m)
+	if !m.leaving && !m.gone {
+		return
+	}
+	m.State = Working
+	w.restore(m) // first, as they get a spot near it
+	for _, a := range m.crew {
+		w.restore(a)
+	}
+	m.crew = nil
+}
+
+// arrive brings in a session, with what it did before it was on the map. That is
+// no news. Nor does it warn of conflicts: they are found in the order of time,
+// and the others are ahead by now.
+func (w *World) arrive(session string, past []Event) {
+	if len(past) == 0 && w.sessions[session] == nil {
+		return // it hasn't done anything yet
+	}
+	m := w.mainOf(session, w.Now)
+	w.resume(m)
+	w.arriving = true
+	for _, e := range past {
+		w.Apply(e, true)
+	}
+	w.arriving = false
+	for _, a := range w.Agents {
+		if a.main() == m {
+			a.Born, a.Flash = w.Now, w.Now+travel
+		}
 	}
 }

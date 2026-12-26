@@ -52,7 +52,7 @@ func (w *World) changed(a *Agent, c change, t time.Time) {
 			continue
 		}
 		all = append(all, other)
-		if other.agent.workedAt(t, a) && a.workedAt(other.at, other.agent) {
+		if !w.arriving && other.agent.workedAt(t, a) && a.workedAt(other.at, other.agent) {
 			w.clash(c.path, other, mine)
 		}
 	}

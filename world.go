@@ -78,9 +78,10 @@ type Agent struct {
 	size    float64 // smoothed call count, so growth is gradual
 	tokRest int
 
-	title string // main sessions only
-	ended bool   // as its log has it; State goes by the clock as well
-	rev   int    // counts changes to what is already in Log
+	title string   // main sessions only
+	crew  []*Agent // agents that left the picture with their main session
+	ended bool     // as its log has it; State goes by the clock as well
+	rev   int      // counts changes to what is already in Log
 
 	leaving bool    // deleted, and falling apart
 	left    float64 // seconds into that; negative while it waits its turn
@@ -148,6 +149,7 @@ type World struct {
 	rng    *rand.Rand
 
 	sessions map[string]*Agent // main hubs by session
+	arriving bool              // see arrive
 	apart    float64           // 0 when Main is in the middle, 1 when it is on the rim, like the others
 
 	changes   map[string][]lastChange // by path, the latest at the end
@@ -177,7 +179,7 @@ func (w *World) Apply(e Event, instant bool) {
 		w.mainOf(e.Session, now).title = e.Text
 		return
 	}
-	if w.First.IsZero() {
+	if w.First.IsZero() || w.arriving && e.T.Before(w.First) {
 		w.First = e.T
 	}
 	if e.T.After(w.Last) {
@@ -331,7 +333,7 @@ func (w *World) spawn(e Event, now float64) {
 	}
 	parent := w.mainOf(e.Session, now)
 	w.resume(parent)
-	if ref, ok := w.calls[e.CallID]; ok {
+	if ref, ok := w.calls[e.CallID]; ok && ref.agent.Session == e.Session {
 		parent = ref.agent
 	}
 	col, ok := w.colors[e.AgentType]
@@ -433,7 +435,14 @@ func (w *World) puff(a *Agent, call, n int, now float64) {
 }
 
 func (w *World) say(t time.Time, a *Agent, text string, err bool) {
-	w.Ticker = append(w.Ticker, tick{T: t, Who: a.Type, Text: text, Color: a.Color, Err: err})
+	if w.arriving {
+		return
+	}
+	who := a.Type
+	if title := w.about(a); a.Parent == nil && title != "" {
+		who = title
+	}
+	w.Ticker = append(w.Ticker, tick{T: t, Who: who, Text: text, Color: a.Color, Err: err})
 	if len(w.Ticker) > 8 {
 		w.Ticker = w.Ticker[1:]
 	}

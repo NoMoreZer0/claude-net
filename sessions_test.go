@@ -3,8 +3,10 @@ package main
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -277,14 +279,35 @@ func TestSessionEnds(t *testing.T) {
 		t.Errorf("%q is left", ids(w))
 	}
 	w.Apply(from("s1", 50, prompt("again")), false)
-	if one.gone || ids(w) != "y " || w.Main != two || one.State != Working {
-		t.Errorf("a session that goes on should come back: %q", ids(w))
+	x := w.byID["x"]
+	if one.gone || ids(w) != "y  x" || w.Main != two || one.State != Working || x.State != Done {
+		t.Errorf("a session that goes on should come back, and then its agent: %q", ids(w))
 	}
 	w.Apply(from("s1", 51, ev(EvCall, "x", "more")), false)
-	if ids(w) != "y  x" {
-		t.Errorf("and so should its agent: %q", ids(w))
+	if ids(w) != "y  x" || x.State != Working {
+		t.Errorf("the agent is at work again: %q", ids(w))
 	}
 	draw(newCanvas(200, 50), w, Status{}, u)
+
+	// With the session come the agents that left with it, but not a deleted one.
+	w = twoSessions()
+	w.Apply(from("s2", 7, ev(EvSpawn, "deleted", "")), true)
+	w.byID["deleted"].State = Done
+	(&UI{}).remove(w, []*Agent{w.byID["deleted"]})
+	run4(u, w)
+	w.ended("s2")
+	run4(u, w)
+	w.Apply(from("s2", 50, prompt("again")), false)
+	if y := w.byID["y"]; y.gone || y.State != Done || !w.byID["deleted"].gone {
+		t.Errorf("y %+v, deleted gone %v", y, w.byID["deleted"].gone)
+	}
+	(&UI{}).remove(w, []*Agent{w.byID["y"]})
+	run4(u, w)
+	w.ended("s2")
+	run4(u, w)
+	if w.Apply(from("s2", 60, prompt("once more")), false); !w.byID["y"].gone {
+		t.Error("y was deleted since")
+	}
 
 	// An agent that is heard of first brings its session back.
 	for _, e := range []Event{ev(EvCall, "y", "more"), ev(EvSpawn, "z", "")} {
@@ -343,6 +366,74 @@ func TestSessionsKeepApart(t *testing.T) {
 	}
 }
 
+// Agents are reeled in by their hub, so it has to be the last to go.
+func TestSessionFallsApart(t *testing.T) {
+	for _, id := range []string{"s1", "s2"} {
+		w, u := twoSessions(), &UI{}
+		for i := 0; i < 60; i++ {
+			w.Apply(from(id, 8, ev(EvSpawn, fmt.Sprint(id, i), "")), true)
+		}
+		// The user has just deleted some of its agents: they go one by one, too.
+		for i := 0; i < 20; i++ {
+			w.byID[fmt.Sprint(id, i)].State = Done
+		}
+		u.Open = true // that takes a moment longer
+		u.removeUnused(w)
+		m := w.sessions[id]
+		w.ended(id)
+		c := newCanvas(120, 40)
+		for i := 0; i < 100; i++ {
+			w.Step(0.05)
+			u.advance(w, 0.05)
+			draw(c, w, Status{}, u)
+			for _, a := range w.Agents {
+				if a.main() == m && m.broken() > 0.45 && a.broken() < 0.6 && a != m {
+					t.Fatalf("%s has lost its hub", a.ID)
+				}
+			}
+		}
+		if n := len(w.Agents); n != 1 || w.Main.leaving {
+			t.Errorf("%d agents are left: %q", n, ids(w))
+		}
+	}
+}
+
+// Logs and keys can bring anything in any order. Each step is drawn.
+func TestSessionsInAnyOrder(t *testing.T) {
+	kinds := []Kind{EvSpawn, EvSpawn, EvCall, EvCall, EvCall, EvResult, EvPrompt, EvIdle, EvFinish, EvFail, EvTokens}
+	keys := []string{"down", "down", "up", "enter", "esc", "x", "X", "m", "a"}
+	for seed := int64(1); seed <= 40; seed++ {
+		r := rand.New(rand.NewSource(seed))
+		w, u, c := newWorld(testRepo()), &UI{}, newCanvas(120, 40)
+		agents := []string{"", ""}
+		for i := 0; i < 80; i++ {
+			s, call := fmt.Sprint("s", r.Intn(3)), fmt.Sprint("c", r.Intn(i+1))
+			switch n := r.Intn(12); {
+			case n == 0:
+				w.ended(s)
+			case n == 1:
+				w.arrive(s, []Event{from(s, i, ev(EvCall, "", fmt.Sprint("old", i)))})
+			case n < 5:
+				u.handle(input{key: keys[r.Intn(len(keys))]}, w, c.W)
+			default:
+				e := ev(kinds[r.Intn(len(kinds))], agents[r.Intn(len(agents))], call)
+				e.Paths, e.Tokens = []string{"/p/a.go"}, r.Intn(900)
+				if e.Kind == EvSpawn {
+					e.Agent = fmt.Sprint("a", i)
+					agents = append(agents, e.Agent)
+				}
+				w.Apply(from(s, i, e), n == 5)
+			}
+			w.Step(0.2)
+			u.advance(w, 0.2)
+			draw(c, w, Status{}, u)
+			if m := w.Main; m.leaving || m.gone || m.Parent != nil || slices.Contains(w.Agents, m) {
+				t.Fatalf("seed %d, step %d: %+v can't be the first hub", seed, i, m)
+			}
+		}
+	}
+}
+
 func TestSessionsInTheList(t *testing.T) {
 	w := twoSessions()
 	got := ""
@@ -383,6 +474,16 @@ func TestSessionTitles(t *testing.T) {
 	if got := text(); !strings.Contains(got, "claude · Docs]0;T for· all") || strings.Contains(got, "claude · Write the docs") {
 		t.Error("the title should replace the first prompt")
 	}
+	w.Apply(from("s2", 8, ev(EvCall, "", "c3")), true)
+	w.Apply(from("s2", 9, ev(EvCall, "y", "c4")), true)
+	if n := len(w.Ticker); w.Ticker[n-2].Who != "Docs]0;T for· all" || w.Ticker[n-1].Who != "t" {
+		t.Errorf("the bottom lines should tell sessions apart: %+v", w.Ticker[n-2:])
+	}
+	w.Apply(from("s3", 10, ev(EvCall, "", "c5")), true) // no prompt, no title
+	if n := len(w.Ticker); w.Ticker[n-1].Who != "claude" {
+		t.Errorf("who is that? %+v", w.Ticker[n-1])
+	}
+	w.ended("s3")
 	w.ended("s2")
 	if strings.Contains(text(), "claude · ") {
 		t.Error("one session needs no title")

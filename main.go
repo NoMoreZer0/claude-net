@@ -293,9 +293,7 @@ func live(o options) error {
 		now := time.Now()
 		if o.session == "" && now.Sub(lastScan) > time.Second {
 			lastScan = now
-			if err := p.follow(openSessions(now, dir), now); err != nil {
-				return p.w, Status{}, err
-			}
+			p.follow(openSessions(now, dir))
 		}
 		if dt > 0 && now.Sub(lastPoll) > 200*time.Millisecond {
 			lastPoll = now

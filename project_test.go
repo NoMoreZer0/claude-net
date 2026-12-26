@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -55,6 +56,18 @@ func open(t *testing.T, dir string, ids ...string) *project {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// follow waits for the sessions that join.
+func follow(p *project, now time.Time, open ...Session) error {
+	p.follow(open)
+	for p.fresh != nil {
+		if err := p.join(now); err != nil {
+			return err
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return nil
 }
 
 func sessionsOf(p *project) string {
@@ -137,18 +150,18 @@ func TestSessionJoinsAndLeaves(t *testing.T) {
 	}
 	w := p.w
 	p.u.pick("")
-	follow := func(ids ...string) {
+	see := func(ids ...string) {
 		t.Helper()
 		var list []Session
 		for _, id := range ids {
 			list = append(list, session(dir, id))
 		}
-		if err := p.follow(list, time.Unix(30, 0)); err != nil {
+		if err := follow(p, time.Unix(30, 0), list...); err != nil {
 			t.Fatal(err)
 		}
 		run4(p.u, p.w)
 	}
-	follow("one", "two")
+	see("one", "two")
 	if sessionsOf(p) != "one two" || p.w != w || p.u.selected(w) != w.Main {
 		t.Fatalf("it should join the picture and leave the pick alone: %s", sessionsOf(p))
 	}
@@ -158,25 +171,25 @@ func TestSessionJoinsAndLeaves(t *testing.T) {
 
 	p.u.pick("two")
 	p.u.Open = true
-	follow("one", "three")
+	see("one", "three")
 	if sessionsOf(p) != "one two three" {
 		t.Errorf("its history is open, so it stays: %s", sessionsOf(p))
 	}
 	p.u.pick("of-two")
-	follow("one", "three")
+	see("one", "three")
 	if sessionsOf(p) != "one two three" {
 		t.Errorf("so does its agent's: %s", sessionsOf(p))
 	}
 	p.u.Open = false
-	follow("one", "three")
+	see("one", "three")
 	if sessionsOf(p) != "one three" {
 		t.Errorf("it has ended: %s", sessionsOf(p))
 	}
-	follow("one", "three", "two") // claude --resume
+	see("one", "three", "two") // claude --resume
 	if sessionsOf(p) != "one three two" || len(p.w.byID["two"].calls) != 1 || p.w.byID["of-two"].gone {
 		t.Errorf("it is open again: %s, %d calls", sessionsOf(p), len(p.w.byID["two"].calls))
 	}
-	follow()
+	see()
 	if len(p.w.mains()) != 1 {
 		t.Errorf("the last one stays: %s", sessionsOf(p))
 	}
@@ -210,7 +223,7 @@ func TestSessionJoinsWithAPast(t *testing.T) {
 	if err := saveDeleted("two", []*Agent{{ID: "deleted", calls: make([]callNode, 1)}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.follow([]Session{session(dir, "two"), session(dir, "one")}, time.Unix(120, 0)); err != nil {
+	if err := follow(p, time.Unix(120, 0), session(dir, "two"), session(dir, "one")); err != nil {
 		t.Fatal(err)
 	}
 	if a := p.w.byID["deleted"]; a == nil || !a.gone {
@@ -264,18 +277,17 @@ func TestSessionWithoutAnyStep(t *testing.T) {
 	if st := p.status(time.Unix(30, 0)); st != (Status{Mode: "LIVE", Extra: "new"}) {
 		t.Errorf("it is open, but there is no time to count from: %+v", st)
 	}
-	if err := p.follow(nil, time.Unix(30, 0)); err != nil || p.status(time.Unix(30, 0)).Mode != "WAITING" {
-		t.Errorf("%v, %+v", err, p.status(time.Unix(30, 0)))
+	if p.follow(nil); p.status(time.Unix(30, 0)).Mode != "WAITING" {
+		t.Errorf("%+v", p.status(time.Unix(30, 0)))
 	}
 	if st := open(t, dir, "new", "old").status(time.Unix(30, 0)); st.Extra != "old" {
 		t.Errorf("the header should name the one on the map: %+v", st)
 	}
 
 	p = open(t, dir, "old")
-	list := []Session{session(dir, "new")}
-	follow := func() {
+	see := func() {
 		t.Helper()
-		if err := p.follow(list, time.Unix(30, 0)); err != nil {
+		if err := follow(p, time.Unix(30, 0), session(dir, "new")); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.poll(time.Unix(30, 0)); err != nil {
@@ -283,14 +295,14 @@ func TestSessionWithoutAnyStep(t *testing.T) {
 		}
 		run4(p.u, p.w)
 	}
-	follow()
-	follow()
+	see()
+	see()
 	if st := p.status(time.Unix(30, 0)); sessionsOf(p) != "old" || st.Extra != "old" {
 		t.Errorf("on the map: %s, in the header: %+v", sessionsOf(p), st)
 	}
 	writeFile(t, filepath.Join(dir, "new.jsonl"), empty+sessionLog("new"), 0)
-	follow()
-	follow()
+	see()
+	see()
 	if st := p.status(time.Unix(30, 0)); sessionsOf(p) != "new" || st.Extra != "new" {
 		t.Errorf("on the map: %s, in the header: %+v", sessionsOf(p), st)
 	}
@@ -299,12 +311,12 @@ func TestSessionWithoutAnyStep(t *testing.T) {
 func TestRestartedSession(t *testing.T) {
 	dir := folder(t, map[string]string{"old": sessionLog("old", "5 /p/a.go")})
 	p := open(t, dir, "old")
-	if err := p.follow(nil, time.Unix(30, 0)); err != nil || sessionsOf(p) != "old" {
-		t.Fatalf("%v, %s", err, sessionsOf(p))
+	if p.follow(nil); sessionsOf(p) != "old" {
+		t.Fatal(sessionsOf(p))
 	}
 	writeFile(t, filepath.Join(dir, "new.jsonl"), sessionLog("new"), 0)
 	for i := 0; i < 2; i++ {
-		if err := p.follow([]Session{session(dir, "new")}, time.Unix(31, 0)); err != nil {
+		if err := follow(p, time.Unix(31, 0), session(dir, "new")); err != nil {
 			t.Fatal(err)
 		}
 		run4(p.u, p.w)
@@ -322,7 +334,7 @@ func TestRestartedSession(t *testing.T) {
 	if err := p.poll(time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.follow([]Session{session(dir, "new")}, time.Unix(31, 0)); err != nil || sessionsOf(p) != "new" {
+	if err := follow(p, time.Unix(31, 0), session(dir, "new")); err != nil || sessionsOf(p) != "new" {
 		t.Errorf("%v, %s", err, sessionsOf(p))
 	}
 }
@@ -335,7 +347,7 @@ func TestLostLog(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := p.follow([]Session{session(dir, "one"), session(dir, "two"), session(dir, "three")}, time.Unix(30, 0)); err != nil {
+	if err := follow(p, time.Unix(30, 0), session(dir, "one"), session(dir, "two"), session(dir, "three")); err != nil {
 		t.Errorf("one that can't be read doesn't matter to the rest: %v", err)
 	}
 	if err := p.poll(time.Unix(31, 0)); err != nil {
@@ -355,7 +367,73 @@ func TestLostLog(t *testing.T) {
 	if _, err := openProject(options{}, "/p", []Session{session(dir, "one")}, time.Unix(33, 0)); err == nil {
 		t.Error("nor when it starts")
 	}
-	if p = open(t, dir); p.follow([]Session{session(dir, "one")}, time.Unix(33, 0)) == nil {
+	if p = open(t, dir); follow(p, time.Unix(33, 0), session(dir, "one")) == nil {
 		t.Error("nor when it was waiting")
+	}
+}
+
+// Nothing may wait for a log: it can be hundreds of megabytes. This one can't be
+// read until it is released, and then it has some text.
+func slowLog(t *testing.T, path, text string) (release func()) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Skip("no named pipes here: ", err)
+	}
+	return func() {
+		f, err := os.OpenFile(path, os.O_WRONLY, 0) // waits for the reader
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		os.Remove(path)
+		writeFile(t, path, text, 0)
+		f.Close()
+	}
+}
+
+// inTime fails if f takes long.
+func inTime(t *testing.T, what string, f func()) {
+	t.Helper()
+	done := make(chan bool)
+	go func() { f(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal(what, "waits for a log")
+	}
+}
+
+func TestJoiningDoesNotWait(t *testing.T) {
+	log := sessionLog("one", "5 /p/a.go")
+	dir := folder(t, map[string]string{"one": log})
+	p := open(t, dir, "one")
+	release := slowLog(t, filepath.Join(dir, "big.jsonl"), sessionLog("big", "7 /p/a.go"))
+	list, now := []Session{session(dir, "big"), session(dir, "one")}, time.Unix(20, 0)
+	writeFile(t, filepath.Join(dir, "one.jsonl"), log+editRecords("more", 6, "/p/b.go"), 0)
+	inTime(t, "the picture", func() {
+		p.follow(list)
+		first := p.fresh
+		if p.follow(list); p.fresh != first {
+			t.Error("it is being read already")
+		}
+		if err := p.poll(now); err != nil {
+			t.Error(err)
+		}
+	})
+	if sessionsOf(p) != "one" || len(p.w.Main.calls) != 1 {
+		t.Errorf("%s with %d calls", sessionsOf(p), len(p.w.Main.calls))
+	}
+	inTime(t, "the end of it", release)
+	for i := 0; sessionsOf(p) != "one big"; i++ {
+		if err := p.poll(now); err != nil || i > 5000 {
+			t.Fatalf("%v; the big one never came", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(p.w.Main.calls); n != 2 {
+		t.Errorf("%d calls, the others should go on", n)
 	}
 }

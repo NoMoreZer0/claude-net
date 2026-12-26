@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,5 +140,403 @@ func TestSplitOffSession(t *testing.T) {
 		if strings.TrimSpace(got) != want {
 			t.Errorf("shared %v: got %q want %q", shared, got, want)
 		}
+	}
+}
+
+// from says whose log an event is in.
+func from(session string, s int, e Event) Event {
+	e.Session = session
+	return sec(s, e)
+}
+
+func prompt(text string) Event {
+	return Event{Kind: EvPrompt, Label: text, Text: text}
+}
+
+// twoSessions has the main hub and agent x of session s1, and those of s2 with
+// agent y.
+func twoSessions() *World {
+	w := newWorld(testRepo())
+	for _, e := range []Event{
+		from("s1", 1, prompt("Fix the login")), from("s1", 2, ev(EvSpawn, "x", "")),
+		from("s2", 3, prompt("Write the docs")), from("s2", 4, ev(EvSpawn, "y", "")),
+		from("s2", 5, ev(EvCall, "", "c1")), from("s1", 6, ev(EvCall, "y", "c2")),
+	} {
+		w.Apply(e, true)
+	}
+	w.Settle()
+	return w
+}
+
+func TestSecondSessionJoins(t *testing.T) {
+	w := newWorld(testRepo())
+	w.Apply(from("s1", 1, prompt("one")), true)
+	w.Apply(from("s1", 2, ev(EvCall, "", "c1")), true)
+	w.Settle()
+	if x, y := w.hub(w.Main); w.several() || len(w.Agents) != 0 || x != 0 || y != 0 {
+		t.Fatalf("one session belongs in the middle: %v %v, %d more hubs", x, y, len(w.Agents))
+	}
+	w.Apply(from("s2", 3, prompt("two")), false)
+	w.Apply(from("s2", 4, ev(EvCall, "", "c2")), false)
+	w.Apply(from("s2", 5, ev(EvSpawn, "y", "")), false)
+	two := w.byID["s2"]
+	if !w.several() || two == nil || two.Parent != nil || ids(w) != "s2 y" || len(two.calls) != 1 || len(w.Main.calls) != 1 {
+		t.Fatalf("the second session should have a hub of its own: %s", ids(w))
+	}
+	if two.Color == w.Main.Color {
+		t.Error("both hubs have one colour")
+	}
+	if y := w.byID["y"]; y.Parent != two || y.main() != two || y.Session != "s2" {
+		t.Error("its agent hangs on another hub")
+	}
+	for _, m := range w.mains() {
+		if x, y := w.hub(m); math.Hypot(x, y) > 0.01 {
+			t.Error("hubs should fly out from the middle, not jump")
+		}
+	}
+	for i := 0; i < 60; i++ {
+		w.Step(0.05)
+	}
+	x1, y1 := w.hub(w.Main)
+	x2, y2 := w.hub(two)
+	if math.Hypot(x1, y1) < 0.5 || math.Hypot(x2, y2) < 0.5 || math.Hypot((x1-x2)*w.Aspect, y1-y2) < 1 {
+		t.Errorf("both should be on the rim, and apart: %.2f,%.2f and %.2f,%.2f", x1, y1, x2, y2)
+	}
+	w.Settle()
+	if a, b := w.radius(w.Main), w.radius(two); math.Abs(a-b) > 0.001 {
+		t.Errorf("with as many calls, they should be of one size: %.2f and %.2f", a, b)
+	}
+	w.Apply(from("s2", 6, ev(EvResult, "", "c2")), false)
+	if _, ok := w.thinking(two); !ok {
+		t.Error("it is between two steps")
+	}
+	w.Step(121)
+	if _, ok := w.thinking(two); ok {
+		t.Error("after two minutes a session rather waits for something")
+	}
+	if w.Active() != 1 || w.subagents() != 1 {
+		t.Errorf("a session is not an agent: %d/%d", w.Active(), w.subagents())
+	}
+	w.RetireStale(time.Unix(5000, 0), staleAfter)
+	if two.State != Working || w.byID["y"].State != Done {
+		t.Error("silence ends agents, not sessions")
+	}
+}
+
+func TestOneSessionLooksTheSame(t *testing.T) {
+	picture := func(session string) string {
+		w, c := newWorld(testRepo()), newCanvas(200, 50)
+		for i, e := range []Event{prompt("Fix it"), ev(EvSpawn, "x", ""), ev(EvSpawn, "y", ""), ev(EvCall, "", "c1"), ev(EvCall, "x", "c2"), ev(EvIdle, "", "")} {
+			w.Apply(from(session, i+1, e), false)
+			w.Step(0.3)
+		}
+		draw(c, w, Status{Mode: "LIVE"}, &UI{Picked: true, Open: true, follow: true})
+		return c.flush()
+	}
+	if picture("") != picture("s1") {
+		t.Error("naming the only session should change nothing")
+	}
+}
+
+func TestSessionEnds(t *testing.T) {
+	w, u := twoSessions(), &UI{}
+	if !w.ended("s2") || w.several() {
+		t.Fatal("the second session should leave")
+	}
+	if w.ended("s2") || w.ended("s1") {
+		t.Error("one is leaving already, and the other is the last")
+	}
+	w.Apply(from("s2", 20, prompt("wait")), false)
+	if two := w.byID["s2"]; two.leaving || two.State != Working || len(w.mains()) != 2 {
+		t.Error("it goes on before it is gone")
+	}
+	w.ended("s2")
+	run4(u, w)
+	for i := 0; i < 80; i++ {
+		w.Step(0.05)
+	}
+	if x, y := w.hub(w.Main); ids(w) != "x" || math.Hypot(x, y) > 0.01 {
+		t.Errorf("%q is left, and the first hub is at %v, %v", ids(w), x, y)
+	}
+	if w.ended("s1") || w.ended("nobody") {
+		t.Error("the last session stays")
+	}
+
+	w = twoSessions()
+	one, two := w.Main, w.byID["s2"]
+	if !w.ended("s1") || w.Main != two {
+		t.Fatal("the second session should take over")
+	}
+	run4(u, w)
+	w.Step(5)
+	draw(newCanvas(200, 50), w, Status{}, u)
+	if ids(w) != "y" || w.byID[""] != one || !one.gone || len(order(w)) != 2 {
+		t.Errorf("%q is left", ids(w))
+	}
+	w.Apply(from("s1", 50, prompt("again")), false)
+	if one.gone || ids(w) != "y " || w.Main != two || one.State != Working {
+		t.Errorf("a session that goes on should come back: %q", ids(w))
+	}
+	w.Apply(from("s1", 51, ev(EvCall, "x", "more")), false)
+	if ids(w) != "y  x" {
+		t.Errorf("and so should its agent: %q", ids(w))
+	}
+	draw(newCanvas(200, 50), w, Status{}, u)
+
+	// An agent that is heard of first brings its session back.
+	for _, e := range []Event{ev(EvCall, "y", "more"), ev(EvSpawn, "z", "")} {
+		w = twoSessions()
+		w.ended("s2")
+		run4(u, w)
+		w.Apply(from("s2", 50, e), false)
+		if two := w.byID["s2"]; two.gone || w.byID[e.Agent].gone {
+			t.Errorf("%s is there without its session", e.Agent)
+		}
+		draw(newCanvas(200, 50), w, Status{}, u)
+	}
+}
+
+func TestSessionsKeepApart(t *testing.T) {
+	far := func(w *World, a, b *Agent) float64 { return math.Hypot((a.NX-b.NX)*w.Aspect, a.NY-b.NY) }
+	w := twoSessions()
+	w.ended("s2")
+	run4(&UI{}, w)
+	for i := 0; i < 12; i++ { // they fill the rim while the first session is in the middle
+		w.Apply(from("s1", 20, ev(EvSpawn, fmt.Sprint("a", i), "")), true)
+	}
+	w.Apply(from("s2", 30, prompt("again")), true)
+	for i := 0; i < 6; i++ {
+		w.Apply(from("s1", 40, ev(EvSpawn, fmt.Sprint("b", i), "")), true)
+		w.Apply(from("s2", 40, ev(EvSpawn, fmt.Sprint("c", i), "")), true)
+	}
+	w.Settle()
+	hubs := append([]*Agent{w.Main}, w.Agents...)
+	for i, a := range hubs {
+		for _, b := range hubs[:i] {
+			if far(w, a, b) < 0.1 {
+				t.Errorf("%q and %q are on one spot", a.ID, b.ID)
+			}
+		}
+	}
+	own, other := 0.0, 0.0
+	for i := 0; i < 6; i++ {
+		b, c := w.byID[fmt.Sprint("b", i)], w.byID[fmt.Sprint("c", i)]
+		own += far(w, b, b.Parent) + far(w, c, c.Parent)
+		other += far(w, b, c.Parent) + far(w, c, b.Parent)
+	}
+	if own > other*0.8 {
+		t.Errorf("agents should be near their own session: %.1f to it, %.1f to the other", own, other)
+	}
+
+	// The camera and the lines go to where the first hub is now.
+	x, y := w.hub(w.Main)
+	if cam := (&UI{Picked: true, Open: true}).aim(w); cam.x != x || cam.y != y || math.Hypot(x, y) < 0.5 {
+		t.Errorf("the camera goes to %v, the hub is at %v, %v", cam, x, y)
+	}
+	v := mapView(w, 0, 0)
+	hx, hy := v.hub(w.Main)
+	if ex, ey := v.edge(w.Main, 200, 100); math.Hypot(ex-hx, ey-hy) < 5 {
+		t.Error("lines should end at its cluster, as those of the others do")
+	}
+}
+
+func TestSessionsInTheList(t *testing.T) {
+	w := twoSessions()
+	got := ""
+	for _, a := range order(w) {
+		got += a.ID + ","
+	}
+	if got != ",x,s2,y," {
+		t.Errorf("order: %q", got)
+	}
+	column := func(w *World, id string) int {
+		c, u := newCanvas(200, 50), &UI{List: 1}
+		draw(c, w, Status{}, u)
+		for y, row := range u.rows {
+			if row == id {
+				return strings.IndexAny(string([]rune(screen(c)[y])[:listWidth]), "t") // the type of the agents
+			}
+		}
+		return -1
+	}
+	if a, b := column(w, "x"), column(play(testRepo(), "x says 2"), "x"); a != b+2 {
+		t.Errorf("an agent starts in column %d, and with one session in %d", a, b)
+	}
+}
+
+func TestSessionTitles(t *testing.T) {
+	w := twoSessions()
+	text := func() string {
+		c := newCanvas(200, 50)
+		draw(c, w, Status{}, &UI{List: 1})
+		return strings.Join(screen(c), "\n")
+	}
+	for _, want := range []string{"2/2 agents working", "claude · Fix the login", "claude · Write the docs", "claude Fix the login", "claude Write the docs"} {
+		if !strings.Contains(text(), want) {
+			t.Errorf("%q is not on screen", want)
+		}
+	}
+	w.Apply(Event{Kind: EvTitle, Session: "s2", Text: clean("Docs\x1b]0;T\a for\u202e all")}, true)
+	if got := text(); !strings.Contains(got, "claude · Docs]0;T for· all") || strings.Contains(got, "claude · Write the docs") {
+		t.Error("the title should replace the first prompt")
+	}
+	w.ended("s2")
+	if strings.Contains(text(), "claude · ") {
+		t.Error("one session needs no title")
+	}
+}
+
+func TestConflictBetweenSessions(t *testing.T) {
+	type step struct {
+		session, agent string
+		at             int
+		kind           Kind // EvCall is an edit of a.go
+	}
+	const min = 60
+	for _, c := range []struct {
+		name  string
+		steps []step
+		want  bool
+	}{
+		{"both in the middle of a turn", []step{{"s1", "", 1, EvPrompt}, {"s2", "", 2, EvPrompt}, {"s1", "", 5, EvCall}, {"s2", "", 9, EvCall}}, true},
+		{"the first had ended its turn", []step{{"s1", "", 1, EvPrompt}, {"s2", "", 2, EvPrompt}, {"s1", "", 5, EvCall}, {"s1", "", 6, EvIdle}, {"s2", "", 9, EvCall}}, false},
+		{"the first goes on after the second's turn", []step{{"s1", "", 1, EvCall}, {"s1", "", 2, EvIdle}, {"s2", "", 5, EvCall}, {"s2", "", 6, EvIdle}, {"s1", "", 9, EvCall}}, false},
+		{"a new turn, begun before the other's edit", []step{{"s2", "", 1, EvPrompt}, {"s1", "", 1, EvCall}, {"s1", "", 2, EvIdle}, {"s1", "", 4, EvCall}, {"s2", "", 5, EvCall}}, true},
+		{"the second starts after the first's edit", []step{{"s1", "", 1, EvPrompt}, {"s1", "", 5, EvCall}, {"s2", "", 6, EvPrompt}, {"s2", "", 9, EvCall}}, false},
+		{"the first has been silent for long", []step{{"s1", "", 1, EvCall}, {"s2", "", 1 + 11*min, EvCall}}, false},
+		{"an agent and another session", []step{{"s1", "x", 1, EvSpawn}, {"s2", "", 2, EvPrompt}, {"s1", "x", 5, EvCall}, {"s2", "", 9, EvCall}}, true},
+		{"an agent and its own session, idle", []step{{"s1", "x", 1, EvSpawn}, {"s1", "", 3, EvCall}, {"s1", "", 4, EvIdle}, {"s1", "x", 9, EvCall}}, true},
+		{"agents of two sessions", []step{{"s1", "x", 1, EvSpawn}, {"s2", "y", 2, EvSpawn}, {"s1", "x", 5, EvCall}, {"s2", "y", 9, EvCall}}, true},
+	} {
+		w := newWorld(testRepo())
+		for _, s := range c.steps {
+			if s.kind != EvCall {
+				w.Apply(from(s.session, s.at, ev(s.kind, s.agent, "")), true)
+				continue
+			}
+			for _, e := range changeEvents(s.at, s.agent, "/p/a.go", true) {
+				e.CallID += s.session
+				w.Apply(from(s.session, s.at, e), true)
+			}
+		}
+		if got := len(w.clashes()) == 1; got != c.want {
+			t.Errorf("%s: %q, want a conflict: %v", c.name, clashText(w), c.want)
+		}
+	}
+
+	w := twoSessions()
+	for i, s := range []string{"s1", "s2"} {
+		for _, e := range changeEvents(10+i, "", "/p/a.go", true) {
+			e.CallID += s
+			w.Apply(from(s, 10+i, e), true)
+		}
+	}
+	at := func(s int) string { return time.Unix(int64(s), 0).Local().Format("15:04:05") }
+	if got, want := w.Ticker[len(w.Ticker)-1].Text, `! a.go edited, claude "Fix the login" edited it `+at(10); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestMessageGoesToItsSession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_NET_HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	project := t.TempDir()
+	if _, err := connect(project, "/bin/claude-net"); err != nil {
+		t.Fatal(err)
+	}
+	w := twoSessions()
+	u := &UI{post: &post{project: project}}
+	u.handle(input{key: "m"}, w, 200)
+	if u.Writing {
+		t.Error("nothing is picked, so it isn't clear who should get it")
+	}
+	for id, box := range map[string]string{"": "s1/main", "x": "s1/x", "s2": "s2/main", "y": "s2/y"} {
+		if err := u.post.send(w, w.byID[id], "hello"); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(filesIn(filepath.Join(home, "mail", box), "*.json")); n != 1 {
+			t.Errorf("%d messages in %s", n, box)
+		}
+	}
+	w.Apply(from("s2", 9, ev(EvFinish, "y", "")), false)
+	if err := u.post.send(w, w.byID["y"], "pass it on"); err != nil {
+		t.Fatal(err)
+	}
+	inbox := func() []string { return filesIn(filepath.Join(home, "mail", "s2/main"), "*.json") }
+	if n := len(inbox()); n != 2 {
+		t.Errorf("the session of a finished agent has %d messages", n)
+	}
+	u.post.check(w, time.Now()) // y finished without reading its own
+	u.post.check(w, time.Now().Add(6*time.Second))
+	if n := len(inbox()); n != 3 {
+		t.Errorf("then it has %d", n)
+	}
+	for _, f := range inbox() {
+		os.Remove(f)
+	}
+	w.Step(1)
+	u.post.check(w, time.Now())
+	if w.byID["s2"].Flash != w.Now || w.Main.Flash == w.Now {
+		t.Error("the session that got it should light up")
+	}
+
+	// Whether claude can be woken depends on the agent's own session.
+	w.Apply(from("s2", 10, ev(EvIdle, "", "")), false)
+	writeFile(t, filepath.Join(home, "mail", "s2", "waiter"), fmt.Sprint(os.Getpid()), 0)
+	if a, b := u.deliveryHint(w, w.byID["s2"]), u.deliveryHint(w, w.Main); !strings.Contains(a, "this wakes it up") || strings.Contains(b, "idle") {
+		t.Errorf("s2: %q, s1: %q", a, b)
+	}
+
+	w.ended("s1") // with one left it is clear again
+	u.handle(input{key: "m"}, w, 200)
+	if !u.Writing || u.selected(w) != w.byID["s2"] {
+		t.Error("the message should be for the session that is left")
+	}
+}
+
+func TestDeletionsAreKeptPerSession(t *testing.T) {
+	t.Setenv("CLAUDE_NET_HOME", t.TempDir())
+	w, u := twoSessions(), &UI{post: &post{}}
+	w.Apply(from("s1", 9, ev(EvFinish, "x", "")), true)
+	w.Apply(from("s2", 9, ev(EvFinish, "y", "")), true)
+	u.Picked, u.ID = true, "s2"
+	u.removeOne(w)
+	if w.byID["s2"].leaving || !strings.Contains(w.Ticker[len(w.Ticker)-1].Text, "main session") {
+		t.Error("a session that is open can't be deleted")
+	}
+	u.removeUnused(w)
+	for session, id := range map[string]string{"s1": "x", "s2": "y"} {
+		if was, err := loadDeleted(session); err != nil || len(was) != 1 || was[id] == 0 && id == "y" {
+			t.Errorf("%s: %v %v", session, was, err)
+		}
+	}
+}
+
+func TestSeveralSessionsDrawAtAnySize(t *testing.T) {
+	w := newWorld(testRepo())
+	for i := 0; i < 8; i++ {
+		s := fmt.Sprint("s", i)
+		w.Apply(from(s, i, prompt("Do "+s)), true)
+		w.Apply(from(s, i, ev(EvSpawn, "x"+fmt.Sprint(i), "")), true)
+		w.Apply(from(s, i, ev(EvCall, "", "c"+s)), true)
+	}
+	w.Apply(from("s3", 9, ev(EvSpawn, "x", "")), true) // the one drawAnySize opens
+	w.Settle()
+	for _, m := range w.mains() {
+		if x, y := w.hub(m); math.Hypot(x, y) < 0.5 {
+			t.Errorf("%s is in the middle", m.Session)
+		}
+	}
+	drawAnySize(w, func(*Canvas, *UI) {})
+	colors := map[RGB]bool{}
+	for _, m := range w.mains() {
+		colors[m.Color] = true
+		if m.Color == yellow || m.Color == crimson {
+			t.Errorf("%v means something else", m.Color)
+		}
+	}
+	if len(w.mains()) != 8 || len(colors) < 7 {
+		t.Errorf("%d sessions in %d colours", len(w.mains()), len(colors))
 	}
 }

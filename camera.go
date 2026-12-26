@@ -27,7 +27,7 @@ func (u *UI) aim(w *World) camera {
 	if !u.Open || a == nil {
 		return camera{0, 0, 1}
 	}
-	if a == w.Main {
+	if w.middle(a) {
 		return camera{0, 0, 1.8}
 	}
 	x, y := w.hub(a)

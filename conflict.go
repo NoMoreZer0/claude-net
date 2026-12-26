@@ -33,9 +33,10 @@ type conflict struct {
 	entry       map[*Agent]int // where it is in the log of each
 }
 
-// workedAt tells whether an agent was working at some time, going by its log.
-func (w *World) workedAt(a *Agent, t time.Time) bool {
-	return a == w.Main || !a.ended && !a.Active.After(t) && t.Sub(a.LastEvent) <= staleAfter
+// workedAt tells whether a was working at some time, going by its log. For its
+// own agents, and only for them, a main session always is.
+func (a *Agent) workedAt(t time.Time, other *Agent) bool {
+	return a == other.main() || !a.ended && !a.Active.After(t) && t.Sub(a.LastEvent) <= staleAfter
 }
 
 // changed notes that a changed a file, and looks for others who are at it too.
@@ -51,7 +52,7 @@ func (w *World) changed(a *Agent, c change, t time.Time) {
 			continue
 		}
 		all = append(all, other)
-		if w.workedAt(other.agent, t) && w.workedAt(a, other.at) {
+		if other.agent.workedAt(t, a) && a.workedAt(other.at, other.agent) {
 			w.clash(c.path, other, mine)
 		}
 	}
@@ -113,7 +114,7 @@ func (l lastChange) clock() string { return l.at.Local().Format("15:04:05") }
 // by says who made a change, for the history of another agent. If there are
 // several of its type, its task tells which one it was.
 func (l lastChange) by(reader *Agent, w *World) string {
-	who, alike := l.agent.Type, 0
+	who, about, alike := l.agent.Type, w.about(l.agent), 0
 	for _, a := range w.byID {
 		if a.Type == who {
 			alike++
@@ -121,10 +122,10 @@ func (l lastChange) by(reader *Agent, w *World) string {
 	}
 	switch {
 	case alike == 1:
-	case l.agent == w.Main:
+	case l.agent == reader.main():
 		who = "the main session"
-	case l.agent.Desc != "":
-		who += ` "` + trunc(l.agent.Desc, 40) + `"`
+	case about != "":
+		who += ` "` + trunc(about, 40) + `"`
 	case who == reader.Type:
 		who = "another " + who
 	}

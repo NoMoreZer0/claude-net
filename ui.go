@@ -88,13 +88,17 @@ type hubHit struct {
 
 func (u *UI) listShown(w int) bool { return u.List > 0 || u.List == 0 && w >= minListWidth }
 
-// order lists agents as the sidebar does: main, working, then finished, newest first.
+// order lists agents as the sidebar does: main, working, then finished, newest
+// first. Each session has its own below it.
 func order(w *World) []*Agent {
-	out := []*Agent{w.Main}
-	for _, working := range []bool{true, false} {
-		for i := len(w.Agents) - 1; i >= 0; i-- {
-			if a := w.Agents[i]; (a.State == Working) == working && !a.leaving {
-				out = append(out, a)
+	var out []*Agent
+	for _, m := range w.mains() {
+		out = append(out, m)
+		for _, working := range []bool{true, false} {
+			for i := len(w.Agents) - 1; i >= 0; i-- {
+				if a := w.Agents[i]; (a.State == Working) == working && !a.leaving && a != m && a.main() == m {
+					out = append(out, a)
+				}
 			}
 		}
 	}
@@ -342,9 +346,11 @@ func (u *UI) handle(in input, w *World, width int) bool {
 			w.say(time.Now(), w.Main, "messages can only be sent in live mode", true)
 		case !connected(u.post.project):
 			w.say(time.Now(), w.Main, "not connected yet: run claude-net connect in "+u.post.project, true)
+		case u.selected(w) == nil && w.several():
+			w.say(time.Now(), w.Main, "pick a session or an agent to write to first", true)
 		default:
 			if !u.Picked {
-				u.pick("")
+				u.pick(w.Main.ID)
 			}
 			u.Writing, u.Open, u.follow = true, true, true
 		}
@@ -455,16 +461,16 @@ func (u *UI) write(in input, w *World) {
 
 // deliveryHint says when a message to a would be read.
 func (u *UI) deliveryHint(w *World, a *Agent) string {
-	if w.Main.Idle && (a == w.Main || a.State != Working) {
-		if !canWake(u.post.session) {
+	if a.main().Idle && (a.Parent == nil || a.State != Working) {
+		if !canWake(u.post.of(a)) {
 			return "claude is idle and can't be woken until its next turn ends"
 		}
-		if a == w.Main {
+		if a.Parent == nil {
 			return "claude is idle, this wakes it up"
 		}
 		return "finished: claude will be woken to pass it on"
 	}
-	if a != w.Main && a.State != Working {
+	if a.Parent != nil && a.State != Working {
 		return "finished: claude will be asked to pass it on"
 	}
 	return "read after its current step"
@@ -685,7 +691,7 @@ func drawList(c *Canvas, w *World, u *UI, top, bottom int) {
 		u.addButton(c, 1, bottom-2, "× delete "+unusedAgents(n)+" (X)", "X", glow(crimson, 0.85))
 	}
 
-	list := order(w)
+	list, several := order(w), w.several()
 	first, room := top+1, bottom-top-3
 	if room < 1 {
 		return
@@ -700,12 +706,15 @@ func drawList(c *Canvas, w *World, u *UI, top, bottom int) {
 	for i := from; i < min(len(list), from+room); i++ {
 		a, y := list[i], first+i-from
 		u.rows[y] = a.ID
-		name := a.Type
-		if a.Desc != "" {
-			name += " " + a.Desc
+		name, in := a.Type, 0
+		if about := w.about(a); about != "" {
+			name += " " + about
+		}
+		if several && a.Parent != nil { // below its session
+			in = 2
 		}
 		tok := human(a.Tokens)
-		wd := listWidth - 6 - len(tok)
+		wd := listWidth - 6 - len(tok) - in
 		mark, mc := a.mark()
 		col := textBright
 		if a.State != Working {
@@ -715,9 +724,9 @@ func drawList(c *Canvas, w *World, u *UI, top, bottom int) {
 			c.print(0, y, "▌", a.Color)
 			col = RGB{255, 255, 255}
 		}
-		c.print(1, y, mark, mc)
-		c.print(3, y, trunc(name, wd), col)
-		c.print(3, y, trunc(a.Type, wd), mc)
+		c.print(1+in, y, mark, mc)
+		c.print(3+in, y, trunc(name, wd), col)
+		c.print(3+in, y, trunc(a.Type, wd), mc)
 		c.print(listWidth-2-len(tok), y, tok, textDim)
 	}
 	if hidden := len(list) - room; hidden > 0 {
@@ -811,7 +820,7 @@ func drawLog(c *Canvas, w *World, u *UI, a *Agent, x0, x1, top, bottom int) {
 		title -= utf8.RuneCountInString(label) + 2
 		u.addButton(c, x+wd-utf8.RuneCountInString(label), top, label, "x", glow(crimson, 0.85))
 	}
-	c.print(x+2, top, trunc(strings.TrimSpace(a.Type+"  "+a.Desc), title), a.Color)
+	c.print(x+2, top, trunc(strings.TrimSpace(a.Type+"  "+w.about(a)), title), a.Color)
 	sc := orange
 	if a.State == Failed {
 		sc = crimson

@@ -23,18 +23,20 @@ const (
 	EvFinish
 	EvFail
 	EvPrompt
-	EvText // the agent writing prose
-	EvMail // a message sent from claude-net arriving
-	EvIdle // the main session ended its turn
+	EvText  // the agent writing prose
+	EvMail  // a message sent from claude-net arriving
+	EvIdle  // the main session ended its turn
+	EvTitle // Claude Code found a title for the session
 
 	EvConflict // two agents changed the same file; no log says so, the world finds out
 )
 
 type Event struct {
-	T      time.Time
-	Kind   Kind
-	Agent  string // "" is the main session
-	CallID string // tool call; for EvSpawn/EvFail the call that launched the agent
+	T       time.Time
+	Kind    Kind
+	Session string // whose logs it comes from
+	Agent   string // "" is the main session
+	CallID  string // tool call; for EvSpawn/EvFail the call that launched the agent
 
 	Tool, Label string
 	Paths       []string // absolute paths the call names
@@ -63,11 +65,13 @@ type agentMeta struct {
 
 type record struct {
 	Type      string    `json:"type"`
+	UUID      string    `json:"uuid"`
 	Timestamp time.Time `json:"timestamp"`
 	Cwd       string    `json:"cwd"`
 	IsMeta    bool      `json:"isMeta"`
 	Operation string    `json:"operation"`
 	Content   any       `json:"content"`
+	Title     string    `json:"aiTitle"`
 	// Attachment content is a list of strings for the hook output we look for.
 	Attachment *struct {
 		Type    string `json:"type"`
@@ -104,6 +108,11 @@ type parser struct {
 	tools   map[string]string // call id -> tool name
 	tokens  map[string]int    // message id -> output tokens already reported
 	report  string            // final report, until its delivery is confirmed
+	title   string
+	at      time.Time // of the latest record that has a time
+
+	session string
+	seen    map[string]string // see feed.share
 }
 
 func newParser(agent string, meta agentMeta) *parser {
@@ -114,6 +123,28 @@ func (p *parser) parse(line []byte) []Event {
 	var r record
 	if json.Unmarshal(line, &r) != nil {
 		return nil
+	}
+	out := p.events(r)
+	if p.seen != nil && r.UUID != "" {
+		if first, ok := p.seen[r.UUID]; !ok {
+			p.seen[r.UUID] = p.session
+		} else if first != p.session {
+			return nil
+		}
+	}
+	return out
+}
+
+func (p *parser) events(r record) []Event {
+	if !r.Timestamp.IsZero() {
+		p.at = r.Timestamp
+	}
+	if r.Type == "ai-title" { // logged again and again, without a time
+		if p.agent != "" || p.at.IsZero() || r.Title == p.title {
+			return nil
+		}
+		p.title = r.Title
+		return []Event{{T: p.at, Kind: EvTitle, Text: clean(r.Title)}}
 	}
 	if r.Cwd != "" {
 		p.cwd = r.Cwd

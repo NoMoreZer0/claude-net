@@ -99,6 +99,52 @@ func findSession(q string) (Session, error) {
 	return Session{}, fmt.Errorf("%q matches %d sessions, use more of the id", q, len(hits))
 }
 
+// running reads which sessions Claude Code has open now: it keeps a small file
+// for each. listed is false if there are none to go by.
+func running() (ids map[string]bool, listed bool) {
+	ids = map[string]bool{}
+	for _, f := range filesIn(filepath.Join(filepath.Dir(projectsDir()), "sessions"), "*.json") {
+		var s struct {
+			PID int    `json:"pid"`
+			ID  string `json:"sessionId"`
+		}
+		raw, err := os.ReadFile(f)
+		if err != nil || json.Unmarshal(raw, &s) != nil || s.ID == "" {
+			continue
+		}
+		listed = true
+		if s.PID > 1 && alive(s.PID) {
+			ids[s.ID] = true
+		}
+	}
+	return ids, listed
+}
+
+// openSessions lists the sessions in some project folders that are in use,
+// newest first. One that isn't listed as running is, as long as it writes.
+func openSessions(now time.Time, dirs ...string) []Session {
+	on, listed := running()
+	quiet := 2 * time.Minute
+	if !listed {
+		quiet = time.Hour
+	}
+	var out []Session
+	for _, s := range sessionsIn(dirs...) {
+		last := s.Mod
+		if !on[s.ID] && now.Sub(last) >= quiet && now.Sub(last) < 24*time.Hour { // while its agents work, it may be silent
+			for _, f := range agentFiles(s.File) {
+				if st, err := os.Stat(f); err == nil && st.ModTime().After(last) {
+					last = st.ModTime()
+				}
+			}
+		}
+		if on[s.ID] || now.Sub(last) < quiet {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 const maxLine = 64 << 20 // bytes of an unfinished line to hold on to
 
 // tail reads the complete lines appended to a file since the last read.
@@ -149,15 +195,25 @@ type feed struct {
 	main    *tail
 	agents  map[string]*tail
 	waiting map[string]time.Time // agent logs whose metadata isn't written yet
+	seen    map[string]string
 }
 
 func newFeed(s Session) *feed {
+	p := newParser("", agentMeta{})
+	p.session = s.ID
 	return &feed{
 		session: s,
-		main:    &tail{path: s.File, p: newParser("", agentMeta{})},
+		main:    &tail{path: s.File, p: p},
 		agents:  map[string]*tail{},
 		waiting: map[string]time.Time{},
 	}
+}
+
+// share makes the feeds that are given the same map skip what one of them has
+// read before: a session that is split off starts with a copy of the other's log.
+func (f *feed) share(seen map[string]string) {
+	f.seen = seen
+	f.main.p.seen = seen
 }
 
 // cwd is the folder the session was started in.
@@ -191,6 +247,7 @@ func (f *feed) poll() ([]Event, error) {
 			}
 			id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "agent-"), ".jsonl")
 			t = &tail{path: path, p: newParser(id, m)}
+			t.p.session, t.p.seen = f.session.ID, f.seen
 			f.agents[path] = t
 		}
 		evs, err := t.read()
@@ -198,6 +255,9 @@ func (f *feed) poll() ([]Event, error) {
 			return nil, err
 		}
 		out = append(out, evs...)
+	}
+	for i := range out {
+		out[i].Session = f.session.ID
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].T.Before(out[j].T) })
 	return out, nil

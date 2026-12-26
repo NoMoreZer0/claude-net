@@ -190,8 +190,13 @@ func conflictLog(a *Agent) []string {
 
 func TestConflictText(t *testing.T) {
 	at := func(s int64) string { return time.Unix(s, 0).Local().Format("15:04:05") }
-	start := func(typ, desc string) *World {
+	start := func(typ, desc string, others ...string) *World {
 		w := newWorld(testRepo())
+		for i, typ := range others {
+			e := sec(1, ev(EvSpawn, fmt.Sprint("other", i), ""))
+			e.AgentType = typ
+			w.Apply(e, true)
+		}
 		x, y := sec(1, ev(EvSpawn, "x", "")), sec(1, ev(EvSpawn, "y", ""))
 		x.AgentType, x.Desc = typ, desc
 		y.AgentType, y.Desc = "developer", "Write it"
@@ -236,6 +241,19 @@ func TestConflictText(t *testing.T) {
 	}
 	if got := conflictLog(start("developer", "").byID["y"]); !strings.Contains(got[0], "another developer edited it") {
 		t.Errorf("%q", got)
+	}
+	w = start("tester", "Check it", "developer", "developer")
+	if got := conflictLog(w.byID["x"]); !strings.Contains(got[0], `developer "Write it" probably edited it`) {
+		t.Errorf("there are three developers: %q", got)
+	}
+	if last := w.Ticker[len(w.Ticker)-1].Text; !strings.Contains(last, "tester edited it") {
+		t.Errorf("but one tester: %q", last)
+	}
+	if got := conflictLog(start("tester", "", "tester").byID["y"]); !strings.Contains(got[0], ", tester edited it") {
+		t.Errorf("nothing tells the testers apart, and the reader isn't one: %q", got)
+	}
+	if got := conflictLog(start("claude", "Look around").byID["y"]); !strings.Contains(got[0], `claude "Look around" edited it`) {
+		t.Errorf("the main session is claude too: %q", got)
 	}
 	w = newWorld(testRepo())
 	z := sec(1, ev(EvSpawn, "z", ""))

@@ -110,18 +110,23 @@ func (l lastChange) verb() string {
 
 func (l lastChange) clock() string { return l.at.Local().Format("15:04:05") }
 
-// by says who made a change, for the history of another agent. Two of the same
-// type are told apart by their task.
+// by says who made a change, for the history of another agent. If there are
+// several of its type, its task tells which one it was.
 func (l lastChange) by(reader *Agent, w *World) string {
-	who := l.agent.Type
+	who, alike := l.agent.Type, 0
+	for _, a := range w.byID {
+		if a.Type == who {
+			alike++
+		}
+	}
 	switch {
-	case who != reader.Type:
+	case alike == 1:
 	case l.agent == w.Main:
 		who = "the main session"
-	case l.agent.Desc == "":
-		who = "another " + who
-	default:
+	case l.agent.Desc != "":
 		who += ` "` + trunc(l.agent.Desc, 40) + `"`
+	case who == reader.Type:
+		who = "another " + who
 	}
 	return who + " " + l.verb() + " it " + l.clock()
 }

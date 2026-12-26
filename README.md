@@ -108,9 +108,10 @@ two of them change the same file, it gets the same yellow mark as with agents.
 Pick one with the arrow keys and press `enter`, or click it, to fly in. Inside,
 everything works as it does with a single project. `esc` flies back out.
 
-A session counts as open while Claude Code is running it. One that Claude Code
-doesn't list as running counts for as long as it writes to its log, and 2 minutes
-longer.
+A session counts as open while Claude Code is running it. Once none of them is,
+the next one you start gets a new map. A session that Claude Code doesn't list as
+running counts for as long as it writes to its log, and 2 minutes longer. Older
+versions have no such list; with them it is an hour.
 
 ## Talk to an agent
 

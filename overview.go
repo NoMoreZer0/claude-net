@@ -28,6 +28,7 @@ type overview struct {
 	out  bool    // it is on its way back
 	zoom float64 // how far it is: 0 at its place in the grid, 1 on the whole screen
 
+	roster  roster
 	found   chan []Session // from the search that is going on
 	last    time.Time      // when that began
 	looked  bool           // one has come back
@@ -45,11 +46,6 @@ type tile struct {
 
 	c          *Canvas
 	x, y, w, h int // where it was drawn last, 0 wide if it wasn't
-}
-
-type loaded struct {
-	p   *project
-	err error
 }
 
 func all(o options) error {
@@ -71,7 +67,7 @@ func (v *overview) tick(_ string, dt, real float64) error {
 	if v.found == nil && now.Sub(v.last) > time.Second {
 		found := make(chan []Session, 1)
 		v.found, v.last = found, now
-		go func() { found <- openSessions(now, filesIn(projectsDir(), "*")...) }()
+		go func() { found <- v.roster.open(now, filesIn(projectsDir(), "*")...) }()
 	}
 	v.advance(now, dt, real)
 	return nil
@@ -104,14 +100,9 @@ func (v *overview) update(list []Session, now time.Time) {
 func (t *tile) follow(open []Session, now time.Time) {
 	t.open = len(open)
 	if t.p != nil {
-		t.p.follow(open)
+		t.p.follow(open, now)
 	} else if t.load == nil {
-		done := make(chan loaded, 1)
-		t.load = done
-		go func() {
-			p, err := openProject(options{}, "", open, now)
-			done <- loaded{p, err}
-		}()
+		t.load = load(options{}, "", open, now)
 	}
 }
 
@@ -132,12 +123,7 @@ func (v *overview) advance(now time.Time, dt, real float64) {
 func (t *tile) advance(now time.Time, dt, real float64) {
 	select {
 	case got := <-t.load:
-		t.load, t.err = nil, got.err
-		// A log that has just begun doesn't name its folder yet. Then it is
-		// loaded once more.
-		if got.err == nil && got.p.u.post.project != "" {
-			t.p = got.p
-		}
+		t.load, t.p, t.err = nil, got.p, got.err
 	default:
 	}
 	if t.p == nil {
@@ -255,11 +241,12 @@ func (v *overview) draw(c *Canvas, paused bool) {
 	}
 	cols, rows := grid(len(v.tiles), c.W, bottom-top)
 	v.cols = cols
-	from := max(0, slices.Index(v.tiles, v.pick)) / (cols * rows) * (cols * rows)
+	from, shown := max(0, slices.Index(v.tiles, v.pick))/(cols*rows)*(cols*rows), 0
 	for i, t := range v.tiles {
 		if t.w = 0; i < from || i >= from+cols*rows {
 			continue
 		}
+		shown++
 		v.place(c, t, (i-from)%cols, (i-from)/cols, cols, rows, top, bottom)
 		if t != v.in {
 			v.paint(t, t.w, t.h, 0, c)
@@ -269,7 +256,7 @@ func (v *overview) draw(c *Canvas, paused bool) {
 	if top > 0 {
 		v.head(c, paused)
 		x := 1
-		if more := len(v.tiles) - cols*rows; more > 0 {
+		if more := len(v.tiles) - shown; more > 0 {
 			x = c.print(x, bottom, count(more, "more project"), textBright) + 3
 		}
 		c.print(x, bottom, "←↑↓→ pick   enter fly in   esc back out   q quit", glow(textDim, 0.8))
@@ -336,6 +323,8 @@ func (v *overview) paint(t *tile, w, h int, s float64, screen *Canvas) {
 		m.graph()
 	} else if t.err == nil {
 		middle(c, "loading…")
+	} else if t.err == errUnasked {
+		middle(c, t.err.Error())
 	}
 	v.title(c, t)
 }
@@ -361,7 +350,7 @@ func (t *tile) folder() string {
 	if t.p == nil {
 		return t.dir
 	}
-	return t.p.u.post.project
+	return t.p.cwd
 }
 
 // why is an error without the path, which would take all the room.
@@ -385,7 +374,7 @@ func (v *overview) title(c *Canvas, t *tile) {
 		c.text[i].inv, c.text[i].fg = true, palette[1]
 	}
 	x++
-	if t.err != nil {
+	if t.err != nil && t.err != errUnasked {
 		c.print(x, 0, trunc(why(t.err), c.W-x), crimson)
 		return
 	}
@@ -399,11 +388,11 @@ func (v *overview) title(c *Canvas, t *tile) {
 	}
 	if n := w.Active(); n > 0 {
 		notes[2] = note{human(n) + " working", textBright}
-	} else if slices.ContainsFunc(w.mains(), func(a *Agent) bool { return !a.Idle }) {
+	} else if slices.ContainsFunc(w.mains(), func(a *Agent) bool { return !a.Idle && t.polled.Sub(a.LastEvent) <= staleAfter }) {
 		notes[2] = note{"working", textBright}
 	}
-	if w.FailCnt > 0 {
-		notes[3] = note{count(w.FailCnt, "failure"), crimson}
+	if n := w.totals().fails; n > 0 {
+		notes[3] = note{count(n, "failure"), crimson}
 	}
 	for _, drop := range []int{3, 0, 2, 1} { // what matters least first
 		n := -3

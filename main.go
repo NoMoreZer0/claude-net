@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -239,6 +240,7 @@ func loadReplay(o options) (*feed, []Event, error) {
 	}
 	f := newFeed(s)
 	evs, err := f.poll()
+	evs = slices.DeleteFunc(evs, func(e Event) bool { return e.Kind == EvTitle }) // for one session its id is enough
 	if err == nil && len(evs) == 0 {
 		err = errors.New("that session has no activity to show")
 	}
@@ -270,7 +272,7 @@ func replay(o options) error {
 		if p.next == len(evs) {
 			extra = "end · r to replay"
 		}
-		return w, Status{"REPLAY", w.Last.Sub(w.First), extra}, nil
+		return w, Status{"REPLAY", w.age(w.Last), extra}, nil
 	}})
 }
 
@@ -280,7 +282,8 @@ func live(o options) error {
 		return err
 	}
 	dir, now := projectDirFor(cwd), time.Now()
-	list := openSessions(now, dir)
+	var r roster
+	list := r.open(now, dir)
 	if o.session != "" || len(list) == 0 {
 		s, ok, err := pick(o)
 		if err != nil {
@@ -299,7 +302,7 @@ func live(o options) error {
 		now := time.Now()
 		if o.session == "" && now.Sub(lastScan) > time.Second {
 			lastScan = now
-			p.follow(openSessions(now, dir))
+			p.follow(r.open(now, dir), now)
 		}
 		if dt > 0 && now.Sub(lastPoll) > 200*time.Millisecond {
 			lastPoll = now
@@ -324,7 +327,7 @@ func frame(o options) error {
 	c := newCanvas(cw, ch)
 	end := max(1, int(o.at*float64(len(evs))))
 	st := func() Status {
-		return Status{"REPLAY", w.Last.Sub(w.First), fmt.Sprintf("%d%%", end*100/len(evs))}
+		return Status{"REPLAY", w.age(w.Last), fmt.Sprintf("%d%%", end*100/len(evs))}
 	}
 	u := &UI{List: -1}
 	draw(c, w, st(), u) // sets the aspect ratio used for placement

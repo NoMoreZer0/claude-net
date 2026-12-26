@@ -706,13 +706,14 @@ func (v *view) hud(st Status, full bool) {
 		x = v.c.print(x+1, 0, label, textDim)
 	}
 	item(fmt.Sprintf("%d/%d", w.Active(), w.subagents()), "agents working", textBright)
-	item(fmt.Sprint(w.Calls), "calls", textBright)
-	item(human(w.Tokens), "tokens written", textBright)
+	sum := w.totals()
+	item(fmt.Sprint(sum.calls), "calls", textBright)
+	item(human(sum.tokens), "tokens written", textBright)
 	fc := textBright
-	if w.FailCnt > 0 {
+	if sum.fails > 0 {
 		fc = crimson
 	}
-	item(fmt.Sprint(w.FailCnt), "failures", fc)
+	item(fmt.Sprint(sum.fails), "failures", fc)
 	if n := len(w.clashes()); n > 0 {
 		v.c.print(x+3, 0, count(n, "conflict"), yellow)
 	}

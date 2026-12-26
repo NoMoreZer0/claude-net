@@ -60,8 +60,8 @@ func open(t *testing.T, dir string, ids ...string) *project {
 
 // follow waits for the sessions that join.
 func follow(p *project, now time.Time, open ...Session) error {
-	p.follow(open)
-	for p.fresh != nil {
+	p.follow(open, now)
+	for p.fresh != nil || p.next != nil {
 		if err := p.join(now); err != nil {
 			return err
 		}
@@ -126,8 +126,8 @@ func TestSplitOffSessionOnTheMap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.w.Calls != 4 || len(p.w.mains()) != 2 || len(p.w.clashes()) != 0 {
-		t.Errorf("%d calls, sessions %s, conflicts %q", p.w.Calls, sessionsOf(p), clashText(p.w))
+	if n := p.w.totals().calls; n != 4 || len(p.w.mains()) != 2 || len(p.w.clashes()) != 0 {
+		t.Errorf("%d calls, sessions %s, conflicts %q", n, sessionsOf(p), clashText(p.w))
 	}
 
 	// The call that launched an agent can be in both logs. It belongs to its own.
@@ -207,7 +207,7 @@ func TestSessionJoinsWithAPast(t *testing.T) {
 		t.Fatal(err)
 	}
 	run4(p.u, p.w)
-	first, lines := p.w.First, len(p.w.Ticker)
+	age, lines := p.w.age(time.Unix(110, 0)), len(p.w.Ticker)
 
 	// By its log, two had finished its turn long before one made its change.
 	past := sessionLog("two", "9 "+file) + endOfTurn("two", 10)
@@ -238,7 +238,7 @@ func TestSessionJoinsWithAPast(t *testing.T) {
 	if n := len(p.w.Ticker); n != lines+1 || p.w.Ticker[n-1].Text != "prompt Go on" {
 		t.Errorf("only its new prompt is news: %+v", p.w.Ticker[lines:])
 	}
-	if !p.w.First.Before(first) {
+	if p.w.age(time.Unix(110, 0)) <= age {
 		t.Error("the clock should count from the earliest start")
 	}
 	for _, id := range []string{"two", "x"} {
@@ -266,76 +266,6 @@ func TestSessionJoinsWithAPast(t *testing.T) {
 	}
 	if err := p.poll(time.Unix(1000, 0)); err != nil || p.w.byID["x"].State != Done {
 		t.Errorf("%v; but after a quarter of an hour it won't go on", err)
-	}
-}
-
-// A new session is on the map from its first step. Until then the old one stays.
-func TestSessionWithoutAnyStep(t *testing.T) {
-	empty := `{"type":"mode","mode":"normal"}` + "\n"
-	dir := folder(t, map[string]string{"old": sessionLog("old", "5 /p/a.go"), "new": empty})
-	p := open(t, dir, "new")
-	if st := p.status(time.Unix(30, 0)); st != (Status{Mode: "LIVE", Extra: "new"}) {
-		t.Errorf("it is open, but there is no time to count from: %+v", st)
-	}
-	if p.follow(nil); p.status(time.Unix(30, 0)).Mode != "WAITING" {
-		t.Errorf("%+v", p.status(time.Unix(30, 0)))
-	}
-	if st := open(t, dir, "new", "old").status(time.Unix(30, 0)); st.Extra != "old" {
-		t.Errorf("the header should name the one on the map: %+v", st)
-	}
-
-	p = open(t, dir, "old")
-	see := func() {
-		t.Helper()
-		if err := follow(p, time.Unix(30, 0), session(dir, "new")); err != nil {
-			t.Fatal(err)
-		}
-		if err := p.poll(time.Unix(30, 0)); err != nil {
-			t.Fatal(err)
-		}
-		run4(p.u, p.w)
-	}
-	see()
-	see()
-	if st := p.status(time.Unix(30, 0)); sessionsOf(p) != "old" || st.Extra != "old" {
-		t.Errorf("on the map: %s, in the header: %+v", sessionsOf(p), st)
-	}
-	writeFile(t, filepath.Join(dir, "new.jsonl"), empty+sessionLog("new"), 0)
-	see()
-	see()
-	if st := p.status(time.Unix(30, 0)); sessionsOf(p) != "new" || st.Extra != "new" {
-		t.Errorf("on the map: %s, in the header: %+v", sessionsOf(p), st)
-	}
-}
-
-func TestRestartedSession(t *testing.T) {
-	dir := folder(t, map[string]string{"old": sessionLog("old", "5 /p/a.go")})
-	p := open(t, dir, "old")
-	if p.follow(nil); sessionsOf(p) != "old" {
-		t.Fatal(sessionsOf(p))
-	}
-	writeFile(t, filepath.Join(dir, "new.jsonl"), sessionLog("new"), 0)
-	for i := 0; i < 2; i++ {
-		if err := follow(p, time.Unix(31, 0), session(dir, "new")); err != nil {
-			t.Fatal(err)
-		}
-		run4(p.u, p.w)
-	}
-	p.w.Settle()
-	if x, y := p.w.hub(p.w.Main); sessionsOf(p) != "new" || x != 0 || y != 0 {
-		t.Errorf("%s at %v, %v", sessionsOf(p), x, y)
-	}
-
-	// Nothing was open at first.
-	p = open(t, dir)
-	if st := p.status(time.Now()); st.Mode != "WAITING" {
-		t.Errorf("%+v", st)
-	}
-	if err := p.poll(time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if err := follow(p, time.Unix(31, 0), session(dir, "new")); err != nil || sessionsOf(p) != "new" {
-		t.Errorf("%v, %s", err, sessionsOf(p))
 	}
 }
 
@@ -369,6 +299,229 @@ func TestLostLog(t *testing.T) {
 	}
 	if p = open(t, dir); follow(p, time.Unix(33, 0), session(dir, "one")) == nil {
 		t.Error("nor when it was waiting")
+	}
+}
+
+// canWrite sets up claude-net's hook for all projects.
+func canWrite(t *testing.T) {
+	t.Helper()
+	writeFile(t, filepath.Join(filepath.Dir(projectsDir()), "settings.json"), `{"hooks":{"Stop":[{"hooks":[{"command":"'/bin/claude-net' hook"}]}]}}`, 0)
+}
+
+// mailTo types a message, as the user does, and tells who has mail then.
+func mailTo(t *testing.T, p *project, text string) string {
+	t.Helper()
+	for _, k := range append(append([]string{"m"}, strings.Split(text, "")...), "enter", "esc", "esc", "esc") {
+		p.u.handle(input{key: k}, p.w, 200)
+	}
+	home := os.Getenv("CLAUDE_NET_HOME")
+	var out []string
+	for _, s := range filesIn(filepath.Join(home, "mail"), "*") {
+		for _, box := range filesIn(s, "*") {
+			for _, f := range filesIn(box, "*.json") {
+				rel, _ := filepath.Rel(filepath.Join(home, "mail"), box)
+				out = append(out, rel)
+				os.Remove(f)
+			}
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+const unasked = `{"type":"mode","mode":"normal"}` + "\n" // the log of a session that has just been opened
+
+// When nothing on the map is open any more, the next session gets a map of its
+// own, as if claude-net was started again.
+func TestNextSessionGetsANewMap(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(repo, "a.go"), "", 0)
+	dir := folder(t, map[string]string{"old": sessionLog("old", "5 "+repo+"/a.go", "6 "+repo+"/a.go"), "gone": sessionLog("gone")})
+	canWrite(t)
+	p, err := openProject(options{repo: repo}, "/p", []Session{session(dir, "old"), session(dir, "gone")}, time.Unix(20, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, now := p.u, time.Unix(1000, 0)
+	u.List = -1
+	u.pick("") // but its history isn't open any more
+	u.logLines(p.w.Main, 60)
+	writeFile(t, filepath.Join(repo, "b.go"), "", 0)
+	writeFile(t, filepath.Join(dir, "new.jsonl"), unasked, 0)
+	if err := follow(p, now, session(dir, "new")); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.status(now); sessionsOf(p) != "new" || st != (Status{Mode: "LIVE", Extra: "new"}) {
+		t.Fatalf("on the map: %s, in the header: %+v", sessionsOf(p), st)
+	}
+	if x, y := p.w.hub(p.w.Main); x != 0 || y != 0 || p.w.Main.Color != mainColor || p.w.totals() != (totals{}) || len(p.w.Agents) != 0 {
+		t.Errorf("it should look like a new start: %v,%v %+v %+v", x, y, p.w.Main.Color, p.w.totals())
+	}
+	if _, _, ok := p.w.Repo.Find(filepath.Join(repo, "b.go")); !ok || p.w.Repo.Files != 2 {
+		t.Errorf("the project has a new file, and the map shows %d", p.w.Repo.Files)
+	}
+	if p.u != u || u.List != -1 || u.Picked {
+		t.Error("the list should stay as it is, but the pick is gone")
+	}
+	if u.cache.key != "" || u.cache.lines != nil {
+		t.Error("a new agent can get the address of an old one, and would show its history")
+	}
+	if got := mailTo(t, p, "hi"); got != "new/main" {
+		t.Errorf("the message went to %q", got)
+	}
+	for _, id := range []string{"old", "gone"} {
+		if err := os.Remove(filepath.Join(dir, id+".jsonl")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "new.jsonl"), unasked+sessionLog("new", "990 "+repo+"/b.go"), 0)
+	if err := p.poll(now); err != nil || p.w.totals().calls != 1 {
+		t.Errorf("%v, %+v; it goes on without the old logs", err, p.w.totals())
+	}
+
+	// One that can't be read changes nothing, until it can.
+	was := p.w
+	for i := 0; i < 2; i++ {
+		if err := follow(p, now, session(dir, "bad")); err != nil || p.w != was {
+			t.Errorf("%v, new map: %v", err, p.w != was)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "bad.jsonl"), sessionLog("bad"), 0)
+	if err := follow(p, now, session(dir, "bad")); err != nil || sessionsOf(p) != "bad" {
+		t.Errorf("%v, on the map: %s", err, sessionsOf(p))
+	}
+
+	// Nor does the old map go away from someone who reads or writes there.
+	was = p.w
+	writeFile(t, filepath.Join(dir, "next.jsonl"), sessionLog("next"), 0)
+	p.follow([]Session{session(dir, "next")}, now)
+	u.pick("")
+	u.Open = true
+	for i := 0; i < 2; i++ {
+		if err := follow(p, now, session(dir, "next")); err != nil || p.w != was {
+			t.Fatalf("%v, new map: %v", err, p.w != was)
+		}
+	}
+	if sessionsOf(p) != "bad next" || !u.Open {
+		t.Errorf("on the map: %s; it should have joined, as the history of the other one is open", sessionsOf(p))
+	}
+	u.Open = false
+	if err := follow(p, now, session(dir, "next")); err != nil || sessionsOf(p) != "next" || p.w != was {
+		t.Errorf("%v, on the map: %s; now the other one can go", err, sessionsOf(p))
+	}
+}
+
+func TestWaitingForASession(t *testing.T) {
+	dir := folder(t, nil)
+	canWrite(t)
+	p := open(t, dir)
+	now := time.Unix(30, 0)
+	if st := p.status(now); st.Mode != "WAITING" {
+		t.Errorf("%+v", st)
+	}
+	if err := p.poll(now); err != nil {
+		t.Fatal(err)
+	}
+	p.u.handle(input{key: "m"}, p.w, 200)
+	if p.u.Writing {
+		t.Error("there is nobody to write to")
+	}
+	p.u.handle(input{key: "enter"}, p.w, 200) // looks at what isn't there
+	writeFile(t, filepath.Join(dir, "first.jsonl"), unasked, 0)
+	if err := follow(p, now, session(dir, "first")); err != nil || sessionsOf(p) != "first" {
+		t.Fatalf("%v, on the map: %s", err, sessionsOf(p))
+	}
+	if got := mailTo(t, p, "hi"); got != "first/main" {
+		t.Errorf("the message went to %q", got)
+	}
+}
+
+func TestWhoseHistoryIsOpen(t *testing.T) {
+	p := &project{w: twoSessions(), u: &UI{}}
+	for id, want := range map[string]string{"": "s1", "x": "s1", "s2": "s2", "y": "s2", "who": ""} {
+		p.u.Open = false
+		if p.u.pick(id); p.onScreen() != "" {
+			t.Errorf("%q is only picked", id)
+		}
+		p.u.Open = true
+		if got := p.onScreen(); got != want {
+			t.Errorf("%q is one of %q, not of %q", id, want, got)
+		}
+	}
+}
+
+// One that joins others is there at once, too, though it hasn't done anything.
+func TestSessionIsThereBeforeItsFirstStep(t *testing.T) {
+	dir := folder(t, map[string]string{"one": sessionLog("one", "5 /p/a.go"), "new": unasked})
+	canWrite(t)
+	p, now := open(t, dir, "one"), time.Unix(30, 0)
+	was := p.w
+	if err := follow(p, now, session(dir, "one"), session(dir, "new")); err != nil || sessionsOf(p) != "one new" || p.w != was {
+		t.Fatalf("%v, on the map: %s", err, sessionsOf(p))
+	}
+	if st := p.status(now); st.Extra != "2 sessions" || st.Elapsed != 29*time.Second {
+		t.Errorf("%+v", st)
+	}
+	if p.follow([]Session{session(dir, "new"), session(dir, "one")}, now); p.fresh != nil || p.next != nil || len(p.on) != 2 {
+		t.Errorf("both are here already, and it follows %d", len(p.on))
+	}
+	p.u.pick("new")
+	if got := mailTo(t, p, "hi"); got != "new/main" {
+		t.Errorf("the message went to %q", got)
+	}
+	if got := sessionsOf(open(t, dir, "new", "one")); got != "one new" {
+		t.Errorf("on the map: %s; the one with a past is the first", got)
+	}
+}
+
+// A pick that has no agent any more would swallow keys.
+func TestPickLeavesWithItsSession(t *testing.T) {
+	dir := folder(t, map[string]string{"one": sessionLog("one"), "two": sessionLog("two"), "three": sessionLog("three")})
+	now := time.Unix(30, 0)
+	for picked, stays := range map[string]bool{"": true, "two": false} {
+		p := open(t, dir, "one", "two", "three")
+		if p.u.pick(picked); p.w.Main.Session != "one" {
+			t.Fatal(sessionsOf(p))
+		}
+		if err := follow(p, now, session(dir, "one"), session(dir, "three")); err != nil {
+			t.Fatal(err)
+		}
+		if p.u.Picked != stays {
+			t.Errorf("%q was picked, and now something is: %v", picked, p.u.Picked)
+		}
+	}
+
+	// Even an open one can go: its log can't be read any more.
+	p := open(t, dir, "one", "two")
+	p.u.pick("")
+	p.u.Open, p.u.Writing = true, true
+	if err := os.Remove(filepath.Join(dir, "one.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.poll(now); err != nil || sessionsOf(p) != "two" || p.u.Picked || p.u.Open || p.u.Writing {
+		t.Errorf("%v, on the map: %s, %+v", err, sessionsOf(p), p.u)
+	}
+}
+
+// With /branch a session goes on under a new name, and with a copy of its log.
+func TestSplitOffSessionTakesThePastAlong(t *testing.T) {
+	past := sessionLog("past", "5 /p/a.go", "6 /p/b.go")
+	dir := folder(t, map[string]string{"one": past, "other": sessionLog("other"), "two": past + editRecords("two", 9, "/p/a.go")})
+	now := time.Unix(30, 0)
+	for _, others := range [][]Session{nil, {session(dir, "other")}} {
+		p := open(t, dir, "one")
+		if len(others) > 0 {
+			p = open(t, dir, "one", "other")
+		}
+		if err := follow(p, now, append(others, session(dir, "two"))...); err != nil {
+			t.Fatal(err)
+		}
+		two := p.w.sessions["two"]
+		if two == nil || len(two.calls) != 3 || p.w.sessions["one"] != nil && !p.w.sessions["one"].leaving {
+			t.Fatalf("on the map: %s, %+v", sessionsOf(p), two)
+		}
+		if got := p.w.totals().calls; got != 3 || p.w.age(now) != 29*time.Second {
+			t.Errorf("%d calls in %v", got, p.w.age(now))
+		}
 	}
 }
 
@@ -406,6 +559,40 @@ func inTime(t *testing.T, what string, f func()) {
 	}
 }
 
+// Until the next map is there the last one stays, whatever happens to its logs.
+func TestNextMapDoesNotWait(t *testing.T) {
+	dir := folder(t, map[string]string{"one": sessionLog("one", "5 /p/a.go")})
+	p, now := open(t, dir, "one"), time.Unix(20, 0)
+	release := slowLog(t, filepath.Join(dir, "big.jsonl"), sessionLog("big", "7 /p/a.go", "8 /p/a.go"))
+	list := []Session{session(dir, "big")}
+	inTime(t, "the picture", func() {
+		p.follow(list, now)
+		first := p.next
+		if p.follow(list, now); p.next != first {
+			t.Error("it is being loaded already")
+		}
+		if err := os.Remove(filepath.Join(dir, "one.jsonl")); err != nil {
+			t.Error(err)
+		}
+		if err := p.poll(now); err != nil {
+			t.Errorf("%v; that one is over", err)
+		}
+	})
+	if sessionsOf(p) != "one" || len(p.w.Main.calls) != 1 {
+		t.Errorf("%s with %d calls", sessionsOf(p), len(p.w.Main.calls))
+	}
+	inTime(t, "the end of it", release)
+	for i := 0; sessionsOf(p) != "big"; i++ {
+		if err := p.poll(now); err != nil || i > 5000 {
+			t.Fatalf("%v; the big one never came", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(p.w.Main.calls); n != 2 {
+		t.Errorf("%d calls", n)
+	}
+}
+
 func TestJoiningDoesNotWait(t *testing.T) {
 	log := sessionLog("one", "5 /p/a.go")
 	dir := folder(t, map[string]string{"one": log})
@@ -414,9 +601,9 @@ func TestJoiningDoesNotWait(t *testing.T) {
 	list, now := []Session{session(dir, "big"), session(dir, "one")}, time.Unix(20, 0)
 	writeFile(t, filepath.Join(dir, "one.jsonl"), log+editRecords("more", 6, "/p/b.go"), 0)
 	inTime(t, "the picture", func() {
-		p.follow(list)
+		p.follow(list, now)
 		first := p.fresh
-		if p.follow(list); p.fresh != first {
+		if p.follow(list, now); p.fresh != first {
 			t.Error("it is being read already")
 		}
 		if err := p.poll(now); err != nil {

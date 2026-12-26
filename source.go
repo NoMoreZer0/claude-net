@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -99,50 +100,77 @@ func findSession(q string) (Session, error) {
 	return Session{}, fmt.Errorf("%q matches %d sessions, use more of the id", q, len(hits))
 }
 
-// running reads which sessions Claude Code has open now: it keeps a small file
-// for each. listed is false if there are none to go by.
-func running() (ids map[string]bool, listed bool) {
-	ids = map[string]bool{}
-	for _, f := range filesIn(filepath.Join(filepath.Dir(projectsDir()), "sessions"), "*.json") {
-		var s struct {
-			PID int    `json:"pid"`
-			ID  string `json:"sessionId"`
-		}
-		raw, err := os.ReadFile(f)
-		if err != nil || json.Unmarshal(raw, &s) != nil || s.ID == "" {
-			continue
-		}
-		listed = true
-		if s.PID > 1 && alive(s.PID) {
-			ids[s.ID] = true
-		}
-	}
-	return ids, listed
+// roster tells which sessions are open. It goes by the list that Claude Code
+// keeps of those that run: a small file for each, which is gone when it ends.
+type roster struct {
+	files map[string]entry     // what they said the last time
+	on    map[string]bool      // sessions on the list whose process is there
+	ended map[string]time.Time // when one was found to be off it
 }
 
-// openSessions lists the sessions in some project folders that are in use,
-// newest first. One that isn't listed as running is, as long as it writes.
-func openSessions(now time.Time, dirs ...string) []Session {
-	on, listed := running()
+type entry struct {
+	PID int    `json:"pid"`
+	ID  string `json:"sessionId"`
+}
+
+// read brings the list up to date. It reports false if there is none, as with an
+// older Claude Code.
+func (r *roster) read(now time.Time) bool {
+	dir := filepath.Join(filepath.Dir(projectsDir()), "sessions")
+	_, missing := os.Stat(dir)
+	files, on := map[string]entry{}, map[string]bool{}
+	for _, f := range filesIn(dir, "*.json") {
+		e := r.files[f] // as it was, if it is only half written right now
+		var fresh entry
+		if raw, err := os.ReadFile(f); err == nil && json.Unmarshal(raw, &fresh) == nil {
+			e = fresh
+		}
+		if files[f] = e; e.PID > 1 && alive(e.PID) {
+			on[e.ID] = true
+		}
+	}
+	if r.ended == nil {
+		r.ended = map[string]time.Time{}
+	}
+	for id := range r.on {
+		if !on[id] {
+			r.ended[id] = now
+		}
+	}
+	r.files, r.on = files, on
+	return missing == nil
+}
+
+// open lists the sessions in some project folders that are in use, newest first.
+// One that isn't on the list is, as long as it writes. If it was on it before, it
+// has ended, and makes room for others in its folder at once.
+func (r *roster) open(now time.Time, dirs ...string) []Session {
 	quiet := 2 * time.Minute
-	if !listed {
+	if !r.read(now) {
 		quiet = time.Hour
 	}
 	var out []Session
+	over, busy := map[string]bool{}, map[string]bool{} // logs, and folders where one goes on
 	for _, s := range sessionsIn(dirs...) {
 		last := s.Mod
-		if !on[s.ID] && now.Sub(last) >= quiet && now.Sub(last) < 24*time.Hour { // while its agents work, it may be silent
+		if !r.on[s.ID] && now.Sub(last) >= quiet && now.Sub(last) < 24*time.Hour { // while its agents work, it may be silent
 			for _, f := range agentFiles(s.File) {
 				if st, err := os.Stat(f); err == nil && st.ModTime().After(last) {
 					last = st.ModTime()
 				}
 			}
 		}
-		if on[s.ID] || now.Sub(last) < quiet {
-			out = append(out, s)
+		switch {
+		case r.on[s.ID] || now.Sub(last) < quiet && last.After(r.ended[s.ID]):
+			busy[filepath.Dir(s.File)] = true
+		case now.Sub(last) < quiet:
+			over[s.File] = true
+		default:
+			continue
 		}
+		out = append(out, s)
 	}
-	return out
+	return slices.DeleteFunc(out, func(s Session) bool { return over[s.File] && busy[filepath.Dir(s.File)] })
 }
 
 const maxLine = 64 << 20 // bytes of an unfinished line to hold on to

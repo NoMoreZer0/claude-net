@@ -17,7 +17,8 @@ func shown(n int) *overview {
 	v := &overview{}
 	for i := 0; i < n; i++ {
 		t := &tile{dir: fmt.Sprint("dir", i), open: 2}
-		t.p = &project{w: twoSessions(), u: &UI{follow: true, post: &post{project: fmt.Sprintf("/work/shop%d", i)}}}
+		t.p = &project{cwd: fmt.Sprintf("/work/shop%d", i), w: twoSessions(), u: &UI{follow: true}}
+		t.p.u.post = &post{project: t.p.cwd}
 		for _, id := range []string{"s1", "s2"} { // their logs stay empty
 			t.p.on = append(t.p.on, newFeed(Session{File: os.DevNull, ID: id}))
 		}
@@ -297,7 +298,7 @@ func TestTileGrowsIntoTheScreen(t *testing.T) {
 
 func TestOverviewTitles(t *testing.T) {
 	v, c := shown(6), newCanvas(300, 60)
-	name := func(i int, dir string) { v.tiles[i].p.u.post.project = dir }
+	name := func(i int, dir string) { v.tiles[i].p.cwd = dir }
 	name(0, "/work/shop")
 	name(1, "/home/me/web")
 	name(2, "/srv/web")
@@ -318,7 +319,7 @@ func TestOverviewTitles(t *testing.T) {
 			w.Apply(from(s, 30+i, e), true)
 		}
 	}
-	w.FailCnt = 3
+	w.Main.sum.fails, w.sessions["s2"].sum.fails = 1, 2
 	v.tiles[5].p, v.tiles[5].dir = nil, "/logs/-work-later"
 	v.draw(c, false)
 	rows := screen(c)
@@ -333,6 +334,16 @@ func TestOverviewTitles(t *testing.T) {
 	}
 	if strings.Contains(rows[59], "more") {
 		t.Errorf("all are on screen: %q", rows[59])
+	}
+	was := v.tiles[2].p.w.sessions["s1"]
+	v.tiles[2].polled = was.LastEvent.Add(staleAfter + 10*time.Second)
+	if v.draw(c, false); !strings.Contains(screen(c)[v.tiles[2].y], "srv/web  2 sessions · idle") {
+		t.Error("nobody has worked there for a while, whatever the logs say")
+	}
+	v.tiles[2].polled = time.Unix(10, 0)
+	was.Idle, v.tiles[2].p.w.sessions["s2"].LastEvent = true, time.Time{}
+	if v.draw(c, false); !strings.Contains(screen(c)[v.tiles[2].y], "srv/web  2 sessions · idle") {
+		t.Error("one is idle, the other was never asked anything")
 	}
 	a := v.tiles[0]
 	if colorOf(c, a.y, "1 conflict") != yellow || colorOf(c, a.y, "3 failures") != crimson {
@@ -355,6 +366,13 @@ func TestOverviewTitles(t *testing.T) {
 	}
 	if !strings.Contains(screen(c)[11], "5 more") {
 		t.Errorf("nothing says that there are more: %q", screen(c)[11])
+	}
+	v, c = shown(5), newCanvas(80, 24)
+	for i, want := range []string{" 1 more project ", " 1 more project ", " 1 more project ", " 1 more project ", " 4 more projects "} { // four fit
+		v.pick = v.tiles[i]
+		if v.draw(c, false); !strings.HasPrefix(screen(c)[23], want) {
+			t.Errorf("at project %d: %q, want %q", i, strings.TrimSpace(screen(c)[23]), want)
+		}
 	}
 	v, c = shown(0), newCanvas(80, 24)
 	none := func() bool {
@@ -504,7 +522,7 @@ func TestProjectsComeAndGo(t *testing.T) {
 		for i := 0; ; i++ {
 			clock = clock.Add(50 * time.Millisecond)
 			v.advance(clock, 0.01, 0.01)
-			busy := func(a *tile) bool { return a.load != nil || a.p != nil && a.p.fresh != nil }
+			busy := func(a *tile) bool { return a.load != nil || a.p != nil && (a.p.fresh != nil || a.p.next != nil) }
 			if !slices.ContainsFunc(v.tiles, busy) {
 				return
 			}
@@ -599,13 +617,22 @@ func TestProjectsComeAndGo(t *testing.T) {
 		t.Errorf("d's log can't be read: %v", d.err)
 	}
 	writeFile(t, bad.File, `{"type":"mode"}`+"\n", 0)
-	if update(b, bad); d.p != nil || d.err != nil {
+	if update(b, bad); d.p != nil || d.err != errUnasked {
 		t.Error("d has just begun, its folder isn't known yet")
+	}
+	if screenHas("loading…") || screenHas("can't read") || !screenHas("waiting for its first prompt") {
+		t.Error("nothing is loading and nothing is wrong, it waits for its user")
 	}
 	log("d", "d1")
 	if update(b, bad); d.p == nil || names() != "b b1, d d1" {
 		t.Errorf("d can be read now: %v", d.err)
 	}
+	next := session(filepath.Join(dir, "d"), "d2")
+	writeFile(t, next.File, unasked, 0)
+	if update(b, next); names() != "b b1, d d2" {
+		t.Errorf("%s; the folder is known from the session before", names())
+	}
+	bad = next
 	os.Remove(bad.File) // the log is lost while it is on screen
 	v.advance(clock.Add(time.Second), 0.01, 0.01)
 	if d.err == nil || v.tiles[0].err != nil || !screenHas("no such file") {
@@ -614,6 +641,30 @@ func TestProjectsComeAndGo(t *testing.T) {
 	v.enter(d)
 	if fly(v); !screenHas("LIVE") || !screenHas("no such file") {
 		t.Error("nor inside")
+	}
+}
+
+// Until a log names its folder, there are no files to load. Those where claude-net
+// runs are none of its business.
+func TestNoFilesOfAnotherFolder(t *testing.T) {
+	bin := t.TempDir()
+	ran := filepath.Join(bin, "ran")
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\necho >> '"+ran+"'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	dir := folder(t, map[string]string{"new": unasked, "asked": sessionLog("asked")})
+	if _, err := openProject(options{}, "", []Session{session(dir, "new")}, time.Unix(20, 0)); err != errUnasked {
+		t.Errorf("got %v", err)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("it has read some folder")
+	}
+	if _, err := openProject(options{}, "", []Session{session(dir, "new"), session(dir, "asked")}, time.Unix(20, 0)); err != nil {
+		t.Errorf("the other one knows the folder: %v", err)
+	}
+	if _, err := os.Stat(ran); err != nil {
+		t.Error("this check doesn't work: ", err)
 	}
 }
 

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -9,12 +11,21 @@ import (
 
 // project is the open sessions of one folder, together on one map.
 type project struct {
+	o     options
+	cwd   string // the folder
 	w     *World
 	u     *UI
 	on    []*feed           // the sessions that are followed
 	feeds map[string]*feed  // also of those that ended, as they may go on
 	seen  map[string]string // see feed.share
 	fresh chan []reading    // those about to join, while their logs are read
+	next  chan loaded       // the map that comes after this one, while it is loaded
+}
+
+// loaded is a project that was opened in the background.
+type loaded struct {
+	p   *project
+	err error
 }
 
 // reading is what is new in a session's logs.
@@ -24,13 +35,15 @@ type reading struct {
 	err error
 }
 
+var errUnasked = errors.New("waiting for its first prompt")
+
 // news is how old something may be that a session did before it was found here.
 const news = 10 * time.Second
 
 // openProject loads what the sessions of a folder did so far. cwd is that
-// folder if the logs don't tell.
+// folder if the logs don't tell; without both there is nothing to load yet.
 func openProject(o options, cwd string, list []Session, now time.Time) (*project, error) {
-	p := &project{u: &UI{follow: true}, feeds: map[string]*feed{}, seen: map[string]string{}}
+	p := &project{o: o, cwd: cwd, u: &UI{follow: true}, feeds: map[string]*feed{}, seen: map[string]string{}}
 	var evs []Event
 	err := p.add(p.read(list), func(r reading) { evs = append(evs, r.evs...) })
 	if err != nil {
@@ -38,22 +51,38 @@ func openProject(o options, cwd string, list []Session, now time.Time) (*project
 	}
 	for _, f := range p.on {
 		if f.cwd() != "" {
-			cwd = f.cwd()
+			p.cwd = f.cwd()
 			break
 		}
 	}
-	p.w = newWorld(repoFor(o, cwd))
-	p.u.post = &post{project: cwd}
+	if p.cwd == "" {
+		return nil, errUnasked
+	}
+	p.w = newWorld(repoFor(o, p.cwd))
 	sortEvents(evs)
 	for _, e := range evs {
 		p.w.Apply(e, true)
 	}
 	p.w.RetireStale(now, staleAfter)
 	for _, f := range p.on {
+		p.w.mainOf(f.session.ID, longAgo) // it may not have done anything yet
 		p.forget(f.session.ID, now)
+	}
+	if len(p.on) > 0 { // otherwise there is nobody to write to
+		p.u.post = &post{project: p.cwd}
 	}
 	p.w.Settle()
 	return p, nil
+}
+
+// load opens a project in the background.
+func load(o options, cwd string, list []Session, now time.Time) chan loaded {
+	done := make(chan loaded, 1)
+	go func() {
+		p, err := openProject(o, cwd, list, now)
+		done <- loaded{p, err}
+	}()
+	return done
 }
 
 func sortEvents(evs []Event) {
@@ -103,42 +132,69 @@ func (p *project) forget(session string, now time.Time) {
 	p.w.dropDeleted(was)
 }
 
+// onScreen is the session whose history is open.
+func (p *project) onScreen() string {
+	if a := p.u.selected(p.w); p.u.Open && a != nil {
+		return a.Session
+	}
+	return ""
+}
+
 // follow brings the map in line with the sessions that are open now. New ones
 // join, once their logs have been read in the background. Those that have ended
-// leave, unless their history is on screen.
-func (p *project) follow(open []Session) {
-	if p.fresh != nil {
+// leave, unless their history is on screen. If none would be left, the new ones
+// get a map of their own, as if claude-net was started again.
+func (p *project) follow(open []Session, now time.Time) {
+	if p.fresh != nil || p.next != nil {
 		return // one thing after the other
 	}
-	var join []Session
-	stay := map[string]bool{}
-	for _, f := range p.on {
-		stay[f.session.ID] = false
-	}
+	stay, here := map[string]bool{p.onScreen(): true}, map[string]bool{}
 	for _, s := range open {
-		if _, here := stay[s.ID]; !here {
+		stay[s.ID] = true
+	}
+	var ended []*feed
+	for _, f := range p.on {
+		here[f.session.ID] = true
+		if !stay[f.session.ID] {
+			ended = append(ended, f)
+		}
+	}
+	if len(open) > 0 && len(ended) == len(p.on) {
+		p.next = load(p.o, p.cwd, open, now)
+		return
+	}
+	for _, f := range ended { // first, as one that joins may have a past in common
+		p.leave(f)
+	}
+	var join []Session
+	for _, s := range open {
+		if !here[s.ID] {
 			join = append(join, s)
 		}
-		stay[s.ID] = true
 	}
 	if len(join) > 0 {
 		done := make(chan []reading, 1)
 		p.fresh = done
 		go func() { done <- p.read(join) }()
 	}
-	if a := p.u.selected(p.w); p.u.Open && a != nil {
-		stay[a.main().Session] = true
-	}
-	for _, f := range slices.Clone(p.on) {
-		if !stay[f.session.ID] {
-			p.leave(f)
-		}
-	}
 }
 
-// join puts the sessions on the map that have been read by now.
+// join takes in what has been read by now: the next map, or sessions for this one.
 func (p *project) join(now time.Time) error {
 	select {
+	case got := <-p.next:
+		p.next = nil
+		switch {
+		case got.err == nil && p.onScreen() == "": // or else they join this one
+			u := p.u
+			u.Picked, u.Open, u.Writing, u.post = false, false, false, got.p.u.post
+			u.cache.key, u.cache.lines = "", nil // it goes by addresses, which can be used again
+			*p = *got.p
+			p.u = u
+		case len(p.on) == 0:
+			return got.err
+		}
+		return nil
 	case list := <-p.fresh:
 		p.fresh = nil
 		return p.add(list, func(r reading) {
@@ -161,17 +217,21 @@ func (p *project) join(now time.Time) error {
 // stays.
 func (p *project) leave(f *feed) bool {
 	id := f.session.ID
-	if p.w.sessions[id] != nil && !p.w.ended(id) {
+	if !p.w.ended(id) {
 		return false
 	}
 	p.on = slices.DeleteFunc(p.on, func(o *feed) bool { return o == f })
+	maps.DeleteFunc(p.seen, func(_, s string) bool { return s == id })
+	if p.u.selected(p.w) == nil { // it was one of those that left
+		p.u.Picked, p.u.Open, p.u.Writing = false, false, false
+	}
 	return true
 }
 
 // poll reads what is new in the logs. One that can't be read any more is only a
 // reason to stop if nothing else is there to show.
 func (p *project) poll(now time.Time) error {
-	if err := p.join(now); err != nil || p.fresh != nil { // that one shares p.seen
+	if err := p.join(now); err != nil || p.fresh != nil || p.next != nil { // p.read uses p.seen; and here it's all over
 		return err
 	}
 	var evs []Event
@@ -187,7 +247,9 @@ func (p *project) poll(now time.Time) error {
 		p.w.Apply(e, false)
 	}
 	p.w.RetireStale(now, staleAfter)
-	p.u.post.check(p.w, now)
+	if p.u.post != nil {
+		p.u.post.check(p.w, now)
+	}
 	return nil
 }
 
@@ -195,18 +257,12 @@ func (p *project) status(now time.Time) Status {
 	if len(p.on) == 0 {
 		return Status{Mode: "WAITING", Extra: "start claude in this folder"}
 	}
-	st := Status{Mode: "LIVE"}
+	st := Status{Mode: "LIVE", Elapsed: p.w.age(now)}
 	if n := len(p.w.mains()); n > 1 {
 		st.Extra = fmt.Sprintf("%d sessions", n)
 	} else {
 		id := p.w.Main.Session
-		if id == "" { // it hasn't done anything yet
-			id = p.on[0].session.ID
-		}
 		st.Extra = id[:min(8, len(id))]
-	}
-	if !p.w.First.IsZero() {
-		st.Elapsed = now.Sub(p.w.First)
 	}
 	return st
 }

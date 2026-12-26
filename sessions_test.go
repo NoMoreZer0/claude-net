@@ -40,7 +40,7 @@ func TestOpenSessions(t *testing.T) {
 	for _, c := range []struct {
 		name       string
 		log, agent time.Duration // since they changed; no agent log if 0
-		list       string        // in the list of running sessions; "-" if there is no list
+		list       string        // in the list of running sessions; "-" if there is no list, "" if it is empty
 		open       bool
 	}{
 		{"running, and silent for long", 24 * time.Hour, 0, fmt.Sprintf(`{"pid":%d,"sessionId":"s"}`, os.Getpid()), true},
@@ -50,8 +50,10 @@ func TestOpenSessions(t *testing.T) {
 		{"not listed, but at work", 1 * m, 0, fmt.Sprintf(`{"pid":%d,"sessionId":"other"}`, os.Getpid()), true},
 		{"not listed, but an agent is at work", 30 * m, 1 * m, fmt.Sprintf(`{"pid":%d,"sessionId":"other"}`, os.Getpid()), true},
 		{"a process id that means every process", 3 * m, 0, `{"pid":-1,"sessionId":"s"}`, false},
-		{"the list can't be read", 50 * m, 0, `{"pid":`, true},
-		{"the list is of something else", 50 * m, 0, `{"version":1}`, true},
+		{"the last one on the list was closed", 50 * m, 0, "", false},
+		{"it was closed just now", 1 * m, 0, "", true},
+		{"the list can't be read", 50 * m, 0, `{"pid":`, false},
+		{"the list is of something else", 50 * m, 0, `{"version":1}`, false},
 		{"no list, not long ago", 50 * m, 0, "-", true},
 		{"no list, long ago", 70 * m, 0, "-", false},
 	} {
@@ -61,14 +63,90 @@ func TestOpenSessions(t *testing.T) {
 		if c.agent > 0 {
 			writeFile(t, filepath.Join(dir, "s", "subagents", "agent-a.jsonl"), "{}\n", c.agent)
 		}
-		if c.list != "-" {
+		if c.list == "" {
+			writeFile(t, filepath.Join(home, "sessions", "1.abc.key"), "", 0)
+		} else if c.list != "-" {
 			writeFile(t, filepath.Join(home, "sessions", "1.json"), c.list, 0)
 			writeFile(t, filepath.Join(home, "sessions", "1.abc.key"), `{"pid":1,"sessionId":"s"}`, 0)
 		}
-		got := openSessions(time.Now(), dir)
+		got := new(roster).open(time.Now(), dir)
 		if (len(got) == 1) != c.open {
 			t.Errorf("%s: got %v, want open: %v", c.name, got, c.open)
 		}
+	}
+}
+
+// A session that was on the list and no longer is has ended, though its log is
+// fresh. It makes room at once for the next one in its folder. Alone it stays for
+// a while: after /clear it takes a moment until the next one has a log.
+func TestEndedSessionMakesRoom(t *testing.T) {
+	home := logHome(t)
+	log := func(project, id string) {
+		writeFile(t, filepath.Join(home, "projects", project, id+".jsonl"), "{}\n", 0)
+	}
+	list := func(file, text string) { writeFile(t, filepath.Join(home, "sessions", file), text, 0) }
+	runs := func(file, id string) { list(file, fmt.Sprintf(`{"pid":%d,"sessionId":%q}`, os.Getpid(), id)) }
+	var r roster
+	check := func(when, want string) {
+		t.Helper()
+		var got []string
+		for _, s := range r.open(time.Now(), filesIn(filepath.Join(home, "projects"), "*")...) {
+			got = append(got, s.ID)
+		}
+		if slices.Sort(got); strings.Join(got, " ") != want {
+			t.Errorf("%s: open are %v, want %s", when, got, want)
+		}
+	}
+	log("-p", "old")
+	log("-q", "other")
+	log("-q", "loose")
+	runs("1.json", "old")
+	runs("2.json", "other")
+	check("at first, one of them unlisted", "loose old other")
+	runs("1.json", "new")
+	check("after /clear, without a log yet", "loose old other")
+	log("-p", "new")
+	check("with a log", "loose new other")
+	list("1.json", `{"pid":12`)
+	check("its file is being written", "loose new other")
+	runs("1.json", "new")
+	check("and is there", "loose new other")
+	time.Sleep(10 * time.Millisecond) // files have a coarser clock
+	log("-q", "other")                // its last words
+	if err := os.Remove(filepath.Join(home, "sessions", "2.json")); err != nil {
+		t.Fatal(err)
+	}
+	check("the other one was closed", "loose new")
+	check("a second later", "loose new")
+	time.Sleep(10 * time.Millisecond)
+	log("-q", "other")
+	check("something still writes its log", "loose new other")
+	time.Sleep(10 * time.Millisecond)
+	check("and again a second later", "loose new other")
+	runs("3.json", "old")
+	check("back to the old one, in another terminal", "loose new old other")
+	if err := os.Remove(filepath.Join(home, "sessions", "1.json")); err != nil {
+		t.Fatal(err)
+	}
+	check("the new one was closed", "loose old other")
+	if err := os.RemoveAll(filepath.Join(home, "sessions")); err != nil {
+		t.Fatal(err)
+	}
+	check("there is no list any more", "loose new old other")
+}
+
+// A replay shows one session, so it needs no titles. They must not count as steps.
+func TestReplayWithoutTitles(t *testing.T) {
+	dir := filepath.Join(logHome(t), "projects", "-p")
+	title := `{"type":"ai-title","aiTitle":"Fix it"}` + "\n"
+	queue := `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-01-02T03:04:05Z","content":"hi"}` + "\n"
+	writeFile(t, filepath.Join(dir, "steps.jsonl"), sessionLog("steps", "5 /p/a.go")+title, 0)
+	writeFile(t, filepath.Join(dir, "none.jsonl"), queue+title, 0)
+	if _, evs, err := loadReplay(options{session: "steps"}); err != nil || len(evs) != 3 {
+		t.Errorf("%v, %d events; a prompt, a call and its result", err, len(evs))
+	}
+	if _, _, err := loadReplay(options{session: "none"}); err == nil || !strings.Contains(err.Error(), "no activity") {
+		t.Errorf("nothing was done in there: %v", err)
 	}
 }
 
@@ -100,6 +178,51 @@ func editRecords(id string, at int, path string) string {
 	return fmt.Sprintf(`{"type":"assistant","uuid":"%[1]s-1","cwd":"/p","timestamp":"%[2]s","message":{"id":"m%[1]s","content":[{"type":"tool_use","id":"%[1]s","name":"Edit","input":{"file_path":"%[3]s"}}]}}
 {"type":"user","uuid":"%[1]s-2","cwd":"/p","timestamp":"%[2]s","message":{"content":[{"type":"tool_result","tool_use_id":"%[1]s","content":"ok"}]}}
 `, id, when, path)
+}
+
+// A turn is also over when the user stops it, or when a request fails, as it does
+// when the usage limit is reached.
+func TestStoppedTurnIsOver(t *testing.T) {
+	const at = `"timestamp":"2026-01-02T03:04:05Z",`
+	for _, c := range []struct {
+		line      string
+		main, sub string // the kinds of its events, for a session and for an agent
+	}{
+		{`{"type":"user",` + at + `"message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}`, "prompt idle", "prompt"},
+		{`{"type":"user",` + at + `"message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}`, "prompt idle", "prompt"},
+		{`{"type":"user",` + at + `"message":{"content":"[Request interrupted by user]"}}`, "prompt idle", "prompt"},
+		{`{"type":"user",` + at + `"message":{"content":"Why was the [Request interrupted by user]?"}}`, "prompt", "prompt"},
+		{`{"type":"assistant","isApiErrorMessage":true,` + at + `"message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your limit"}]}}`, "text idle", "text"},
+		{`{"type":"assistant",` + at + `"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Done"}]}}`, "text idle", "text finish"},
+		{`{"type":"assistant",` + at + `"message":{"stop_reason":"tool_use","content":[{"type":"text","text":"Let me see"}]}}`, "text", "text"},
+	} {
+		for agent, want := range map[string]string{"": c.main, "a1": c.sub} {
+			p := newParser(agent, agentMeta{})
+			p.started = true
+			if got := kinds(p.parse([]byte(c.line))); got != want {
+				t.Errorf("agent %q, %s: got %q want %q", agent, c.line, got, want)
+			}
+		}
+	}
+
+	// What others do before it goes on is no conflict.
+	stop := `{"type":"user","uuid":"stop","timestamp":"1970-01-01T00:00:06Z","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}` + "\n"
+	for _, stopped := range []bool{true, false} {
+		repo := t.TempDir()
+		a := filepath.Join(repo, "a.go")
+		one, two := sessionLog("one", "100 "+a), sessionLog("two", "5 "+a)
+		if stopped {
+			two += stop
+		}
+		dir := folder(t, map[string]string{"one": one, "two": two + editRecords("two201", 201, a)})
+		p, err := openProject(options{repo: repo}, "/p", []Session{session(dir, "one"), session(dir, "two")}, time.Unix(210, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(p.w.clashes()) == 0; got != stopped {
+			t.Errorf("stopped %v: conflicts %q", stopped, clashText(p.w))
+		}
+	}
 }
 
 func TestSplitOffSession(t *testing.T) {
@@ -245,8 +368,13 @@ func TestOneSessionLooksTheSame(t *testing.T) {
 
 func TestSessionEnds(t *testing.T) {
 	w, u := twoSessions(), &UI{}
+	w.Step(5)
+	x0, y0 := w.hub(w.sessions["s2"])
 	if !w.ended("s2") || w.several() {
 		t.Fatal("the second session should leave")
+	}
+	if x, y := w.hub(w.sessions["s2"]); x != x0 || y != y0 {
+		t.Errorf("its hub jumps from %v, %v to %v, %v", x0, y0, x, y)
 	}
 	if w.ended("s2") || w.ended("s1") {
 		t.Error("one is leaving already, and the other is the last")
@@ -263,8 +391,8 @@ func TestSessionEnds(t *testing.T) {
 	if x, y := w.hub(w.Main); ids(w) != "x" || math.Hypot(x, y) > 0.01 {
 		t.Errorf("%q is left, and the first hub is at %v, %v", ids(w), x, y)
 	}
-	if w.ended("s1") || w.ended("nobody") {
-		t.Error("the last session stays")
+	if w.ended("s1") || w.ended("s2") || w.ended("nobody") {
+		t.Error("the last session stays, and the others aren't there")
 	}
 
 	w = twoSessions()
@@ -319,6 +447,82 @@ func TestSessionEnds(t *testing.T) {
 			t.Errorf("%s is there without its session", e.Agent)
 		}
 		draw(newCanvas(200, 50), w, Status{}, u)
+	}
+}
+
+// The header is about the sessions in the picture. An agent counts even after it
+// was deleted: it was part of the work.
+func TestHeaderCountsWhoIsThere(t *testing.T) {
+	t.Setenv("CLAUDE_NET_HOME", t.TempDir())
+	w, u := twoSessions(), &UI{}
+	for i, e := range []Event{
+		from("s1", 0, Event{Kind: EvTokens, Tokens: 1000}), from("s2", 0, Event{Kind: EvTokens, Tokens: 2000}), from("s2", 0, Event{Kind: EvTokens, Agent: "y", Tokens: 3000}),
+		from("s1", 0, ev(EvCall, "x", "c3")), from("s1", 0, Event{Kind: EvResult, Agent: "x", CallID: "c3", Err: true}), from("s2", 0, ev(EvFail, "y", "")),
+		from("s2", 0, Event{Kind: EvResult, Agent: "y", CallID: "c2", Err: true}),
+	} {
+		e.T = time.Unix(int64(10+i), 0)
+		w.Apply(e, true)
+	}
+	check := func(when, clock, want string) {
+		t.Helper()
+		c := newCanvas(200, 50)
+		draw(c, w, Status{Mode: "LIVE", Elapsed: w.age(time.Unix(101, 0))}, u)
+		if got := screen(c)[0]; !strings.HasPrefix(got, " LIVE  "+clock) || !strings.Contains(got, want) {
+			t.Errorf("%s: %q", when, strings.TrimSpace(got))
+		}
+	}
+	check("both", "00:01:40", "3 calls   6.0k tokens written   3 failures")
+	u.removeUnused(w)
+	run4(u, w)
+	check("without the agent that failed", "00:01:40", "3 calls   6.0k tokens written   3 failures")
+	w.ended("s1")
+	check("the first one has ended", "00:01:38", "2 calls   5.0k tokens written   2 failures")
+	run4(u, w)
+	w.Apply(from("s1", 90, prompt("again")), false)
+	check("it is back", "00:01:40", "3 calls   6.0k tokens written   3 failures")
+	w.ended("s1")
+	w.ended("s2") // the last one stays
+	check("the last one", "00:01:38", "2 calls   5.0k tokens written   2 failures")
+
+	w = newWorld(testRepo())
+	check("nothing yet", "00:00:00", "0 calls   0 tokens written   0 failures")
+	w.Apply(from("s1", 41, ev(EvFinish, "a background command", "")), false)
+	w.Apply(from("s1", 71, ev(EvFinish, "another one", "")), false)
+	check("nothing but commands in the background", "00:01:00", "0 calls   0 tokens written   0 failures")
+}
+
+// Over a day there can be many sessions, but only those in the picture need to
+// be told apart.
+func TestHubsHaveColoursOfTheirOwn(t *testing.T) {
+	w, u, r := newWorld(testRepo()), &UI{}, rand.New(rand.NewSource(1))
+	for i := 0; i < 300; i++ {
+		s := fmt.Sprint("s", r.Intn(12))
+		if m := w.sessions[s]; len(w.mains()) == len(pale) || m != nil && !m.gone && r.Intn(2) == 0 {
+			w.ended(s)
+			run4(u, w)
+			continue
+		}
+		isNew := w.sessions[s] == nil
+		w.Apply(from(s, i, prompt(s)), true)
+		if isNew && len(w.sessions) > 1 && w.sessions[s].Color == mainColor && len(w.mains()) < len(pale) {
+			t.Fatalf("step %d: white is the first one's, as long as there is another", i)
+		}
+		seen := map[RGB]string{}
+		for _, m := range w.mains() {
+			if o, taken := seen[m.Color]; taken {
+				t.Fatalf("step %d: %s and %s have one colour, and there are only %d", i, o, m.Session, len(w.mains()))
+			}
+			seen[m.Color] = m.Session
+		}
+	}
+	for i := 0; i < 20; i++ { // more than there are colours
+		w.Apply(from(fmt.Sprint("more", i), 400, prompt("")), true)
+	}
+	n := map[RGB]int{}
+	for _, m := range w.mains() {
+		if n[m.Color]++; n[m.Color] > 4 {
+			t.Fatalf("%d of %d have the same colour", n[m.Color], len(w.mains()))
+		}
 	}
 }
 

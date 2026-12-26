@@ -32,6 +32,9 @@ type callNode struct {
 	done  bool // its result is in
 }
 
+// totals are the numbers in the header.
+type totals struct{ calls, tokens, fails int }
+
 type dust struct {
 	call   int // index into calls, or -1 for the hub (tokens written)
 	dx, dy float64
@@ -78,10 +81,12 @@ type Agent struct {
 	size    float64 // smoothed call count, so growth is gradual
 	tokRest int
 
-	title string   // main sessions only
-	crew  []*Agent // agents that left the picture with their main session
-	ended bool     // as its log has it; State goes by the clock as well
-	rev   int      // counts changes to what is already in Log
+	title string    // main sessions only
+	began time.Time // main sessions only: the first there is in its logs
+	sum   totals    // main sessions only; includes its agents, also deleted ones
+	crew  []*Agent  // agents that left the picture with their main session
+	ended bool      // as its log has it; State goes by the clock as well
+	rev   int       // counts changes to what is already in Log
 
 	leaving bool    // deleted, and falling apart
 	left    float64 // seconds into that; negative while it waits its turn
@@ -135,8 +140,7 @@ type World struct {
 	Agents []*Agent // excludes Main, in spawn order
 	Ticker []tick
 
-	First, Last            time.Time
-	Tokens, Calls, FailCnt int
+	Last time.Time
 
 	byID   map[string]*Agent
 	byCall map[string]*Agent // launching call -> agent
@@ -179,11 +183,11 @@ func (w *World) Apply(e Event, instant bool) {
 		w.mainOf(e.Session, now).title = e.Text
 		return
 	}
-	if w.First.IsZero() || w.arriving && e.T.Before(w.First) {
-		w.First = e.T
-	}
 	if e.T.After(w.Last) {
 		w.Last = e.T
+	}
+	if m := w.mainOf(e.Session, now); m.began.IsZero() {
+		m.began = e.T
 	}
 
 	if e.Kind == EvSpawn {
@@ -241,7 +245,7 @@ func (w *World) Apply(e Event, instant bool) {
 
 	case EvTokens:
 		a.Tokens += e.Tokens
-		w.Tokens += e.Tokens
+		a.main().sum.tokens += e.Tokens
 		a.tokRest += e.Tokens
 		n := a.tokRest / 400
 		a.tokRest %= 400
@@ -256,7 +260,7 @@ func (w *World) Apply(e Event, instant bool) {
 			a.Flash = now
 			w.restore(a)
 		}
-		w.Calls++
+		a.main().sum.calls++
 		record(EvCall, e.Tool+" "+e.Label)
 		a.Tool, a.Label, a.LabelAt = e.Tool, e.Label, now
 		idx := len(a.calls)
@@ -290,7 +294,7 @@ func (w *World) Apply(e Event, instant bool) {
 		if e.Err {
 			c := &ref.agent.calls[ref.idx]
 			c.err, c.errAt = true, now
-			w.FailCnt++
+			ref.agent.main().sum.fails++
 			record(EvFail, "failed: "+e.Text)
 			w.say(e.T, a, "tool call failed", true)
 		}
@@ -322,7 +326,7 @@ func (w *World) Apply(e Event, instant bool) {
 		}
 		a.State, a.EndedAt = Failed, now
 		record(EvFail, "agent failed")
-		w.FailCnt++
+		a.main().sum.fails++
 		w.say(e.T, a, "FAILED: "+a.Desc, true)
 	}
 }
@@ -501,6 +505,31 @@ func (w *World) RetireStale(now time.Time, after time.Duration) {
 			a.State, a.EndedAt = Done, longAgo
 		}
 	}
+}
+
+// totals adds up the sessions that are in the picture.
+func (w *World) totals() totals {
+	var t totals
+	for _, m := range w.mains() {
+		t.calls += m.sum.calls
+		t.tokens += m.sum.tokens
+		t.fails += m.sum.fails
+	}
+	return t
+}
+
+// age is for how long, at some time, the sessions in the picture have been going on.
+func (w *World) age(t time.Time) time.Duration {
+	var first time.Time
+	for _, m := range w.mains() {
+		if first.IsZero() || !m.began.IsZero() && m.began.Before(first) {
+			first = m.began
+		}
+	}
+	if first.IsZero() {
+		return 0
+	}
+	return t.Sub(first)
 }
 
 func (w *World) Active() int {

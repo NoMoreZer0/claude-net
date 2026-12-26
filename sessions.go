@@ -11,9 +11,10 @@ import (
 // launched them, so they have no parent.
 
 // pale are the colours of the main hubs after the first. What a session touches
-// takes on its colour, so they have to differ.
+// takes on its colour, so they have to differ. The first one's comes last, for
+// when that has left.
 var pale = []RGB{
-	{150, 222, 245}, {250, 178, 216}, {168, 236, 178}, {200, 178, 255}, {150, 190, 255}, {240, 214, 190},
+	{150, 222, 245}, {250, 178, 216}, {168, 236, 178}, {200, 178, 255}, {150, 190, 255}, {240, 214, 190}, mainColor,
 }
 
 func newMain(id string, col RGB) *Agent {
@@ -35,7 +36,7 @@ func (w *World) mainOf(session string, now float64) *Agent {
 	}
 	a := w.Main
 	if len(w.sessions) > 0 {
-		a = newMain(session, pale[(len(w.sessions)-1)%len(pale)])
+		a = newMain(session, pale[0])
 		a.Born, a.Flash = now, now+travel
 		w.byID[session] = a
 		w.enter(a)
@@ -45,8 +46,18 @@ func (w *World) mainOf(session string, now float64) *Agent {
 	return a
 }
 
-// enter puts another main hub on the map.
+// enter puts another main hub on the map. If its colour is taken, it gets one
+// that isn't, or that few have.
 func (w *World) enter(a *Agent) {
+	taken := map[RGB]int{w.Main.Color: 1}
+	for _, o := range w.Agents {
+		taken[o.Color]++
+	}
+	for _, c := range pale {
+		if taken[c] < taken[a.Color] {
+			a.Color = c
+		}
+	}
 	if !w.several() { // Main gives up the middle
 		w.Main.NX, w.Main.NY = w.place(w.Main, w.Agents)
 	}
@@ -154,9 +165,6 @@ func (w *World) resume(m *Agent) {
 // no news. Nor does it warn of conflicts: they are found in the order of time,
 // and the others are ahead by now.
 func (w *World) arrive(session string, past []Event) {
-	if len(past) == 0 && w.sessions[session] == nil {
-		return // it hasn't done anything yet
-	}
 	m := w.mainOf(session, w.Now)
 	w.resume(m)
 	w.arriving = true

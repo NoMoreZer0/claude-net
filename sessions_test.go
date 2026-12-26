@@ -160,7 +160,7 @@ func twoSessions() *World {
 	for _, e := range []Event{
 		from("s1", 1, prompt("Fix the login")), from("s1", 2, ev(EvSpawn, "x", "")),
 		from("s2", 3, prompt("Write the docs")), from("s2", 4, ev(EvSpawn, "y", "")),
-		from("s2", 5, ev(EvCall, "", "c1")), from("s1", 6, ev(EvCall, "y", "c2")),
+		from("s2", 5, ev(EvCall, "", "c1")), from("s2", 6, ev(EvCall, "y", "c2")),
 	} {
 		w.Apply(e, true)
 	}
@@ -224,8 +224,11 @@ func TestSecondSessionJoins(t *testing.T) {
 }
 
 func TestOneSessionLooksTheSame(t *testing.T) {
-	picture := func(session string) string {
+	picture := func(session, title string) string {
 		w, c := newWorld(testRepo()), newCanvas(200, 50)
+		if title != "" {
+			w.Apply(Event{Kind: EvTitle, Session: session, Text: title}, false)
+		}
 		for i, e := range []Event{prompt("Fix it"), ev(EvSpawn, "x", ""), ev(EvSpawn, "y", ""), ev(EvCall, "", "c1"), ev(EvCall, "x", "c2"), ev(EvIdle, "", "")} {
 			w.Apply(from(session, i+1, e), false)
 			w.Step(0.3)
@@ -233,8 +236,8 @@ func TestOneSessionLooksTheSame(t *testing.T) {
 		draw(c, w, Status{Mode: "LIVE"}, &UI{Picked: true, Open: true, follow: true})
 		return c.flush()
 	}
-	if picture("") != picture("s1") {
-		t.Error("naming the only session should change nothing")
+	if picture("", "") != picture("s1", "Fix the login") {
+		t.Error("the id and the title of the only session should change nothing")
 	}
 }
 

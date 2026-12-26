@@ -84,7 +84,10 @@ func (w *World) about(a *Agent) string {
 	if a.Parent != nil {
 		return a.Desc
 	}
-	if a.title != "" || !w.several() {
+	if !w.several() {
+		return ""
+	}
+	if a.title != "" {
 		return a.title
 	}
 	for _, e := range a.Log {

@@ -26,6 +26,8 @@ const (
 	EvText // the agent writing prose
 	EvMail // a message sent from claude-net arriving
 	EvIdle // the main session ended its turn
+
+	EvConflict // two agents changed the same file; no log says so, the world finds out
 )
 
 type Event struct {
@@ -37,6 +39,7 @@ type Event struct {
 	Tool, Label string
 	Paths       []string // absolute paths the call names
 	Explicit    bool     // Paths come from a file argument, not from scanning a command
+	Changes     []string // absolute paths of the files the call writes to
 	Lines       int
 	Err         bool
 	Tokens      int
@@ -181,7 +184,8 @@ func (p *parser) parse(line []byte) []Event {
 				continue
 			}
 			label, paths, explicit := describe(b.Name, b.Input, p.cwd)
-			add(Event{Kind: EvCall, CallID: b.ID, Tool: toolName(b.Name), Label: label, Paths: paths, Explicit: explicit})
+			add(Event{Kind: EvCall, CallID: b.ID, Tool: toolName(b.Name), Label: label, Paths: paths, Explicit: explicit,
+				Changes: changesOf(b.Name, b.Input, p.cwd)})
 		case "tool_result":
 			name := p.tools[b.ToolUseID]
 			switch {
@@ -320,6 +324,22 @@ func describe(tool string, in map[string]any, cwd string) (label string, paths [
 		label = str("description")
 	}
 	return clean(label), paths, explicit
+}
+
+// changesOf lists the files a call will change if it succeeds.
+func changesOf(tool string, in map[string]any, cwd string) []string {
+	key := "file_path"
+	switch tool {
+	case "NotebookEdit":
+		key = "notebook_path"
+	case "Edit", "MultiEdit", "Write":
+	default:
+		return nil
+	}
+	if f, _ := in[key].(string); f != "" {
+		return []string{absPath(f, cwd)}
+	}
+	return nil
 }
 
 func absPath(p, cwd string) string {

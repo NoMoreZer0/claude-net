@@ -70,6 +70,22 @@ func TestCommandPaths(t *testing.T) {
 	}
 }
 
+func TestCallChanges(t *testing.T) {
+	for _, c := range []struct{ tool, key, value, want string }{
+		{"Edit", "file_path", "a.go", "[/p/a.go]"},
+		{"MultiEdit", "file_path", "a.go", "[/p/a.go]"},
+		{"Write", "file_path", "a.go", "[/p/a.go]"},
+		{"NotebookEdit", "notebook_path", "/p/n.ipynb", "[/p/n.ipynb]"},
+		{"Bash", "command", "rm a.go", "[]"},
+		{"Read", "file_path", "a.go", "[]"},
+		{"Edit", "nothing", "", "[]"},
+	} {
+		if got := fmt.Sprint(changesOf(c.tool, map[string]any{c.key: c.value}, "/p")); got != c.want {
+			t.Errorf("%s: got %s want %s", c.tool, got, c.want)
+		}
+	}
+}
+
 func testRepo() *Repo {
 	r := buildRepo("/p", []string{"a.go", "src/b.go"})
 	r.layout()
@@ -94,6 +110,29 @@ func TestRepoFindAndCollapse(t *testing.T) {
 	big := buildRepo("/p", many)
 	if len(big.Nodes) != 101 { // root + 50 folders + 50 subfolders
 		t.Fatalf("collapsed to %d nodes", len(big.Nodes))
+	}
+}
+
+func TestNodeFor(t *testing.T) {
+	w := newWorld(testRepo())
+	for _, c := range []struct {
+		path string
+		grow bool
+		want string
+	}{
+		{"/p/a.go", false, "a.go"},
+		{"/p/src/new.go", false, ""}, // it could be any word of a command
+		{"/p/src/new.go", true, "src/new.go"},
+		{"/p", true, ""},
+		{"/etc/hosts", true, ""},
+	} {
+		got := ""
+		if n, ok := w.nodeFor(c.path, c.grow); ok {
+			got = w.Repo.Nodes[n].Path
+		}
+		if got != c.want {
+			t.Errorf("%s: got %q want %q", c.path, got, c.want)
+		}
 	}
 }
 

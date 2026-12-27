@@ -13,6 +13,7 @@ var (
 	mainColor  = RGB{235, 240, 250}
 	crimson    = RGB{255, 38, 72}  // reserved for failures
 	orange     = RGB{255, 145, 35} // what an agent is doing
+	yellow     = RGB{255, 214, 60} // two agents at one file
 	textDim    = RGB{105, 116, 135}
 	textBright = RGB{200, 210, 225}
 	palette    = []RGB{

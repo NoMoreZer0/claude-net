@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"math"
+	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 	"unicode/utf8"
@@ -11,6 +13,8 @@ import (
 const (
 	coreX, coreY = 0.52, 0.60
 	tickerRows   = 3
+	ringSize     = 3 // around a file in conflict, in dots
+	maxNamed     = 5 // files in conflict with their name on the map
 )
 
 type Status struct {
@@ -79,6 +83,7 @@ func draw(c *Canvas, w *World, st Status, u *UI) {
 			v.pulse(p)
 		}
 		v.labels()
+		v.conflictNames()
 		if u.Open {
 			v.callNames(v.sel)
 		}
@@ -147,15 +152,25 @@ func (v *view) core() {
 		x1, y1 := v.file(e[1])
 		v.c.line(lSkeleton, x0, y0, x1, y1, 1, glow(grey, 0.42))
 	}
+	ringed := map[int]bool{}
+	for _, c := range v.w.clashes() {
+		x, y := v.file(c.node)
+		v.c.ring(lHot, x, y, ringSize, yellow)
+		ringed[c.node] = true
+	}
 	for i, n := range r.Nodes {
 		x, y := v.file(i)
 		fs := v.w.files[i]
+		still, busy := lFile, lNode
+		if ringed[i] { // a cell shows one layer only, so the ring would hide the dot
+			still, busy = lHot, lHot
+		}
 		if fs == nil || v.w.Now < fs.last {
 			b := 0.62
 			if n.Dir {
 				b = 0.85
 			}
-			v.c.disc(lFile, x, y, 0, glow(grey, b))
+			v.c.disc(still, x, y, 0, glow(grey, b))
 			continue
 		}
 		heat := v.decay(fs.last, 2.5)
@@ -171,7 +186,7 @@ func (v *view) core() {
 		if len(fs.agents) > 1 { // several agents met in this file
 			size = 1
 		}
-		v.c.disc(lNode, x, y, size+heat*1.2, mix(glow(col, bright), RGB{255, 255, 255}, heat*0.8))
+		v.c.disc(busy, x, y, size+heat*1.2, mix(glow(col, bright), RGB{255, 255, 255}, heat*0.8))
 	}
 }
 
@@ -577,6 +592,41 @@ func (v *view) labels() {
 	}
 }
 
+// conflictNames names the files that agents changed at the same time, the latest
+// few of them.
+func (v *view) conflictNames() {
+	list := v.w.clashes()
+	ring := func(c *conflict) [4]int {
+		x, y := v.file(c.node)
+		dot := func(f float64) int { return int(math.Round(f)) }
+		return [4]int{dot(x-ringSize) / 2, dot(y-ringSize) / 4, dot(x+ringSize)/2 + 1, dot(y+ringSize)/4 + 1}
+	}
+	for _, c := range list {
+		v.occupied = append(v.occupied, ring(c))
+	}
+	var seen []string
+	for _, c := range list {
+		if slices.Contains(seen, c.path) { // more than two agents
+			continue
+		}
+		if seen = append(seen, c.path); len(seen) > maxNamed {
+			return
+		}
+		name := "! " + trunc(clean(filepath.Base(c.path)), 24)
+		r, wd := ring(c), utf8.RuneCountInString(name)
+		_, y := v.file(c.node)
+		mx, my := (r[0]+r[2]-wd)/2, int(y)/4
+		for _, p := range [][2]int{{r[2] + 1, my}, {r[0] - 1 - wd, my}, {mx, r[3]}, {mx, r[1] - 1}} {
+			box := [4]int{p[0], p[1], p[0] + wd, p[1] + 1}
+			if v.free(box) {
+				v.occupied = append(v.occupied, box)
+				v.c.print(p[0], p[1], name, yellow)
+				break
+			}
+		}
+	}
+}
+
 // callNames names the latest calls of the agent the camera has flown to.
 func (v *view) callNames(a *Agent) {
 	if a == nil || v.cam.z < 1.7 || a.State == Failed {
@@ -638,6 +688,11 @@ func (v *view) hud(st Status, full bool) {
 		fc = crimson
 	}
 	item(fmt.Sprint(w.FailCnt), "failures", fc)
+	if n := len(w.clashes()); n == 1 {
+		v.c.print(x+3, 0, "1 conflict", yellow)
+	} else if n > 1 {
+		v.c.print(x+3, 0, fmt.Sprint(n, " conflicts"), yellow)
+	}
 
 	n := len(w.Ticker)
 	for i := 0; i < tickerRows && i < n; i++ {
@@ -647,6 +702,8 @@ func (v *view) hud(st Status, full bool) {
 		c, tc := t.Color, textBright
 		if t.Err {
 			c, tc = crimson, crimson
+		} else if t.Warn {
+			tc = yellow
 		}
 		x = v.c.print(x+1, y, trunc(t.Who, 18), glow(c, f))
 		v.c.print(x+1, y, trunc(t.Text, max(0, v.c.W-x-2)), glow(tc, f))

@@ -733,7 +733,7 @@ type logLine struct {
 
 // logLines wraps an agent's history to a width.
 func (u *UI) logLines(a *Agent, width int) []logLine {
-	key := fmt.Sprintf("%p %d %d", a, len(a.Log), width)
+	key := fmt.Sprintf("%p %d %d %d", a, len(a.Log), a.rev, width)
 	if u.cache.key == key {
 		return u.cache.lines
 	}
@@ -751,6 +751,8 @@ func (u *UI) logLines(a *Agent, width int) []logLine {
 			add(at, textDim, e.Text, mix(textDim, textBright, 0.5))
 		case EvFail:
 			add(at, crimson, e.Text, crimson)
+		case EvConflict:
+			add(at, yellow, e.Text, yellow)
 		default:
 			title := map[Kind]string{EvPrompt: "TASK", EvText: "SAYS", EvFinish: "REPORT", EvMail: "YOU"}[e.Kind]
 			if e.Kind == EvPrompt && a.Parent == nil {

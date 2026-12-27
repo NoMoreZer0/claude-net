@@ -66,6 +66,7 @@ type agentMeta struct {
 
 type record struct {
 	Type      string    `json:"type"`
+	UUID      string    `json:"uuid"`
 	Timestamp time.Time `json:"timestamp"`
 	Cwd       string    `json:"cwd"`
 	IsMeta    bool      `json:"isMeta"`
@@ -111,6 +112,9 @@ type parser struct {
 	report  string            // final report, until its delivery is confirmed
 	title   string
 	at      time.Time // of the latest record that has a time
+
+	session string
+	seen    map[string]string // see feed.share
 }
 
 func newParser(agent string, meta agentMeta) *parser {
@@ -122,6 +126,18 @@ func (p *parser) parse(line []byte) []Event {
 	if json.Unmarshal(line, &r) != nil {
 		return nil
 	}
+	out := p.events(r)
+	if p.seen != nil && r.UUID != "" {
+		if first, ok := p.seen[r.UUID]; !ok {
+			p.seen[r.UUID] = p.session
+		} else if first != p.session {
+			return nil
+		}
+	}
+	return out
+}
+
+func (p *parser) events(r record) []Event {
 	if !r.Timestamp.IsZero() {
 		p.at = r.Timestamp
 	}

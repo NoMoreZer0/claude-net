@@ -224,15 +224,25 @@ type feed struct {
 	main    *tail
 	agents  map[string]*tail
 	waiting map[string]time.Time // agent logs whose metadata isn't written yet
+	seen    map[string]string
 }
 
 func newFeed(s Session) *feed {
+	p := newParser("", agentMeta{})
+	p.session = s.ID
 	return &feed{
 		session: s,
-		main:    &tail{path: s.File, p: newParser("", agentMeta{})},
+		main:    &tail{path: s.File, p: p},
 		agents:  map[string]*tail{},
 		waiting: map[string]time.Time{},
 	}
+}
+
+// share makes the feeds that are given the same map skip what one of them has
+// read before: a session that is split off starts with a copy of the other's log.
+func (f *feed) share(seen map[string]string) {
+	f.seen = seen
+	f.main.p.seen = seen
 }
 
 // cwd is the folder the session was started in.
@@ -266,6 +276,7 @@ func (f *feed) poll() ([]Event, error) {
 			}
 			id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "agent-"), ".jsonl")
 			t = &tail{path: path, p: newParser(id, m)}
+			t.p.session, t.p.seen = f.session.ID, f.seen
 			f.agents[path] = t
 		}
 		evs, err := t.read()

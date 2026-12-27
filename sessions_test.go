@@ -138,6 +138,21 @@ func TestEndedSessionMakesRoom(t *testing.T) {
 	check("there is no list any more", "loose new old other")
 }
 
+// A replay shows one session, so it needs no titles. They must not count as steps.
+func TestReplayWithoutTitles(t *testing.T) {
+	dir := filepath.Join(logHome(t), "projects", "-p")
+	title := `{"type":"ai-title","aiTitle":"Fix it"}` + "\n"
+	queue := `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-01-02T03:04:05Z","content":"hi"}` + "\n"
+	writeFile(t, filepath.Join(dir, "steps.jsonl"), sessionLog("steps", "5 /p/a.go")+title, 0)
+	writeFile(t, filepath.Join(dir, "none.jsonl"), queue+title, 0)
+	if _, evs, err := loadReplay(options{session: "steps"}); err != nil || len(evs) != 3 {
+		t.Errorf("%v, %d events; a prompt, a call and its result", err, len(evs))
+	}
+	if _, _, err := loadReplay(options{session: "none"}); err == nil || !strings.Contains(err.Error(), "no activity") {
+		t.Errorf("nothing was done in there: %v", err)
+	}
+}
+
 func TestTitleOfASession(t *testing.T) {
 	title := `{"type":"ai-title","aiTitle":"Fix \u001b[31mthe\nlogin page","sessionId":"s"}`
 	dated := `{"type":"user","timestamp":"2026-01-02T03:04:05Z","message":{"content":"hi"}}`
@@ -158,6 +173,14 @@ func TestTitleOfASession(t *testing.T) {
 	if evs := p.parse([]byte(title)); len(evs) != 0 {
 		t.Errorf("an agent has a task, not a title: %+v", evs)
 	}
+}
+
+// editRecords is an edit of a file as Claude Code logs it: the call, its result.
+func editRecords(id string, at int, path string) string {
+	when := time.Unix(int64(at), 0).UTC().Format(time.RFC3339)
+	return fmt.Sprintf(`{"type":"assistant","uuid":"%[1]s-1","cwd":"/p","timestamp":"%[2]s","message":{"id":"m%[1]s","content":[{"type":"tool_use","id":"%[1]s","name":"Edit","input":{"file_path":"%[3]s"}}]}}
+{"type":"user","uuid":"%[1]s-2","cwd":"/p","timestamp":"%[2]s","message":{"content":[{"type":"tool_result","tool_use_id":"%[1]s","content":"ok"}]}}
+`, id, when, path)
 }
 
 // A turn is also over when the user stops it, or when a request fails, as it does
@@ -182,6 +205,68 @@ func TestStoppedTurnIsOver(t *testing.T) {
 			if got := kinds(p.parse([]byte(c.line))); got != want {
 				t.Errorf("agent %q, %s: got %q want %q", agent, c.line, got, want)
 			}
+		}
+	}
+
+	// What others do before it goes on is no conflict.
+	stop := `{"type":"user","uuid":"stop","timestamp":"1970-01-01T00:00:06Z","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}` + "\n"
+	for _, stopped := range []bool{true, false} {
+		repo := t.TempDir()
+		a := filepath.Join(repo, "a.go")
+		one, two := sessionLog("one", "100 "+a), sessionLog("two", "5 "+a)
+		if stopped {
+			two += stop
+		}
+		dir := folder(t, map[string]string{"one": one, "two": two + editRecords("two201", 201, a)})
+		p, err := openProject(options{repo: repo}, "/p", []Session{session(dir, "one"), session(dir, "two")}, time.Unix(210, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(p.w.clashes()) == 0; got != stopped {
+			t.Errorf("stopped %v: conflicts %q", stopped, clashText(p.w))
+		}
+	}
+}
+
+func TestSplitOffSession(t *testing.T) {
+	dir := t.TempDir()
+	past := editRecords("old", 5, "/p/a.go")
+	writeFile(t, filepath.Join(dir, "one.jsonl"), past+editRecords("one", 9, "/p/b.go"), 0)
+	writeFile(t, filepath.Join(dir, "two.jsonl"), past+editRecords("two", 12, "/p/c.go"), 0)
+	for _, id := range []string{"one", "two"} {
+		agent := filepath.Join(dir, id, "subagents", "agent-a")
+		writeFile(t, agent+".meta.json", `{"agentType":"t"}`, 0)
+		writeFile(t, agent+".jsonl", editRecords("inside", 7, "/p/a.go"), 0)
+	}
+	for _, shared := range []bool{true, false} {
+		seen, got := map[string]string{}, ""
+		for _, id := range []string{"one", "two"} {
+			f := newFeed(Session{File: filepath.Join(dir, id+".jsonl"), ID: id})
+			if shared {
+				f.share(seen)
+			}
+			evs, err := f.poll()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range evs {
+				if e.Session != id {
+					t.Errorf("an event of %s says %q", id, e.Session)
+				}
+				if e.Kind == EvCall {
+					got += id + ":" + e.CallID + " "
+				}
+			}
+			if f.cwd() != "/p" {
+				t.Errorf("%s was started in %q", id, f.cwd())
+			}
+		}
+		want := "one:old one:inside one:one two:two"
+		if !shared {
+			want = "one:old one:inside one:one two:old two:inside two:two"
+		}
+		if strings.TrimSpace(got) != want {
+			t.Errorf("shared %v: got %q want %q", shared, got, want)
 		}
 	}
 }
@@ -685,6 +770,34 @@ func TestConflictBetweenSessions(t *testing.T) {
 		at := time.Unix(10, 0).Local().Format("15:04:05")
 		if got, want := w.Ticker[len(w.Ticker)-1].Text, "! a.go edited, "+c.want+" edited it "+at; got != want {
 			t.Errorf("%+v\ngot  %s\nwant %s", c, got, want)
+		}
+	}
+}
+
+// After /compact the log has a summary that looks like a prompt. It asks for
+// nothing, so it doesn't start a turn. Nor does it end one.
+func TestSummaryStartsNoTurn(t *testing.T) {
+	summary := func(mark string) string {
+		return `{"type":"user","uuid":"sum",` + mark + `"timestamp":"1970-01-01T00:00:04Z","message":{"content":"This session is being continued"}}` + "\n"
+	}
+	const marked = `"isCompactSummary":true,`
+	repo := t.TempDir()
+	a, b := filepath.Join(repo, "a.go"), filepath.Join(repo, "b.go")
+	for _, c := range []struct {
+		name, two string // the log of the second session up to second 4
+		want      int
+	}{
+		{"compacted between two turns", sessionLog("two") + endOfTurn("two", 3) + summary(marked), 0},
+		{"a prompt between two turns", sessionLog("two") + endOfTurn("two", 3) + summary(""), 1},
+		{"compacted in the middle of a turn", sessionLog("two", "3 "+b) + summary(marked), 1},
+	} {
+		dir := folder(t, map[string]string{"one": sessionLog("one", "5 "+a), "two": c.two + editRecords("two9", 9, a)})
+		p, err := openProject(options{repo: repo}, "/p", []Session{session(dir, "one"), session(dir, "two")}, time.Unix(10, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(p.w.clashes()); n != c.want {
+			t.Errorf("%s: %d conflicts, want %d", c.name, n, c.want)
 		}
 	}
 }

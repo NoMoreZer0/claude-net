@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -99,6 +100,80 @@ func findSession(q string) (Session, error) {
 	return Session{}, fmt.Errorf("%q matches %d sessions, use more of the id", q, len(hits))
 }
 
+// roster tells which sessions are open. It goes by the list that Claude Code
+// keeps of those that run: a small file for each, which is gone when it ends.
+type roster struct {
+	files map[string]entry     // what they said the last time
+	on    map[string]bool      // sessions on the list whose process is there
+	ended map[string]time.Time // when one was found to be off it
+}
+
+type entry struct {
+	PID int    `json:"pid"`
+	ID  string `json:"sessionId"`
+}
+
+// read brings the list up to date. It reports false if there is none, as with an
+// older Claude Code.
+func (r *roster) read(now time.Time) bool {
+	dir := filepath.Join(filepath.Dir(projectsDir()), "sessions")
+	_, missing := os.Stat(dir)
+	files, on := map[string]entry{}, map[string]bool{}
+	for _, f := range filesIn(dir, "*.json") {
+		e := r.files[f] // as it was, if it is only half written right now
+		var fresh entry
+		if raw, err := os.ReadFile(f); err == nil && json.Unmarshal(raw, &fresh) == nil {
+			e = fresh
+		}
+		if files[f] = e; e.PID > 1 && alive(e.PID) {
+			on[e.ID] = true
+		}
+	}
+	if r.ended == nil {
+		r.ended = map[string]time.Time{}
+	}
+	for id := range r.on {
+		if !on[id] {
+			r.ended[id] = now
+		}
+	}
+	r.files, r.on = files, on
+	return missing == nil
+}
+
+// open lists the sessions in some project folders that are in use, newest first.
+// One that isn't on the list is, as long as it writes. If it was on it before, it
+// has ended, and makes room for others in its folder at once.
+func (r *roster) open(now time.Time, dirs ...string) []Session {
+	quiet := 2 * time.Minute
+	if !r.read(now) {
+		quiet = time.Hour
+	}
+	var out []Session
+	over, busy := map[string]bool{}, map[string]bool{} // logs, and folders where one goes on
+	for _, s := range sessionsIn(dirs...) {
+		last, ended := s.Mod, r.ended[s.ID]
+		silent := now.Sub(last) >= quiet || !last.After(ended)
+		if !r.on[s.ID] && silent && now.Sub(last) < 24*time.Hour { // its agents may still be at work
+			for _, f := range agentFiles(s.File) {
+				if st, err := os.Stat(f); err == nil && st.ModTime().After(last) {
+					last = st.ModTime()
+				}
+			}
+		}
+		switch {
+		case r.on[s.ID] || now.Sub(last) < quiet && last.After(ended):
+			busy[filepath.Dir(s.File)] = true
+		case now.Sub(last) < quiet:
+			over[s.File] = true
+		default:
+			continue
+		}
+		out = append(out, s)
+	}
+	return slices.DeleteFunc(out, func(s Session) bool { return over[s.File] && busy[filepath.Dir(s.File)] })
+}
+
 const maxLine = 64 << 20 // bytes of an unfinished line to hold on to
 
 // tail reads the complete lines appended to a file since the last read.
@@ -149,15 +224,25 @@ type feed struct {
 	main    *tail
 	agents  map[string]*tail
 	waiting map[string]time.Time // agent logs whose metadata isn't written yet
+	seen    map[string]string
 }
 
 func newFeed(s Session) *feed {
+	p := newParser("", agentMeta{})
+	p.session = s.ID
 	return &feed{
 		session: s,
-		main:    &tail{path: s.File, p: newParser("", agentMeta{})},
+		main:    &tail{path: s.File, p: p},
 		agents:  map[string]*tail{},
 		waiting: map[string]time.Time{},
 	}
+}
+
+// share makes the feeds that are given the same map skip what one of them has
+// read before: a session that is split off starts with a copy of the other's log.
+func (f *feed) share(seen map[string]string) {
+	f.seen = seen
+	f.main.p.seen = seen
 }
 
 // cwd is the folder the session was started in.
@@ -191,6 +276,7 @@ func (f *feed) poll() ([]Event, error) {
 			}
 			id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "agent-"), ".jsonl")
 			t = &tail{path: path, p: newParser(id, m)}
+			t.p.session, t.p.seen = f.session.ID, f.seen
 			f.agents[path] = t
 		}
 		evs, err := t.read()
@@ -198,6 +284,9 @@ func (f *feed) poll() ([]Event, error) {
 			return nil, err
 		}
 		out = append(out, evs...)
+	}
+	for i := range out {
+		out[i].Session = f.session.ID
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].T.Before(out[j].T) })
 	return out, nil

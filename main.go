@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -16,9 +17,9 @@ import (
 	"golang.org/x/term"
 )
 
-const usage = `claude-net: watch a Claude Code session as a network
+const usage = `claude-net: watch Claude Code sessions as a network
 
-  claude-net                     follow the session of the current folder live
+  claude-net                     follow the open sessions of the current folder live
   claude-net replay [session]    play a past session back
   claude-net list                list recent sessions
   claude-net frame [session]     print one still frame
@@ -28,7 +29,7 @@ const usage = `claude-net: watch a Claude Code session as a network
                                  message an agent without opening the view
 
 Options (before the session id):
-  -session ID    live: follow this session
+  -session ID    live: follow only this session
   -repo DIR      project to draw as the core (default: the session's folder)
   -speed N       replay speed (default 20)
   -idle N        replay: longest pause between events, seconds (default 0.8)
@@ -182,10 +183,11 @@ func pick(o options) (Session, bool, error) {
 	return Session{}, false, nil
 }
 
-func repoFor(o options, f *feed) *Repo {
+// repoFor loads the files to draw as the core for a session of some folder.
+func repoFor(o options, cwd string) *Repo {
 	root := o.repo
 	if root == "" {
-		root = f.cwd()
+		root = cwd
 	}
 	if root == "" {
 		root, _ = os.Getwd()
@@ -232,6 +234,7 @@ func loadReplay(o options) (*feed, []Event, error) {
 	}
 	f := newFeed(s)
 	evs, err := f.poll()
+	evs = slices.DeleteFunc(evs, func(e Event) bool { return e.Kind == EvTitle }) // for one session its id is enough
 	if err == nil && len(evs) == 0 {
 		err = errors.New("that session has no activity to show")
 	}
@@ -245,7 +248,7 @@ func replay(o options) error {
 		return err
 	}
 	p := &player{events: evs, speed: o.speed, idle: o.idle}
-	w := newWorld(repoFor(o, f))
+	w := newWorld(repoFor(o, f.cwd()))
 	return loop(&UI{follow: true}, func(key string, dt float64) (*World, Status, error) {
 		switch key {
 		case "+", "=":
@@ -254,7 +257,7 @@ func replay(o options) error {
 			p.speed = max(p.speed/1.5, 0.5)
 		case "r":
 			p.next, p.wait = 0, 0
-			w = newWorld(repoFor(o, f))
+			w = newWorld(repoFor(o, f.cwd()))
 		}
 		if dt > 0 {
 			p.advance(w, dt)
@@ -263,96 +266,51 @@ func replay(o options) error {
 		if p.next == len(evs) {
 			extra = "end · r to replay"
 		}
-		return w, Status{"REPLAY", w.Last.Sub(w.First), extra}, nil
+		return w, Status{"REPLAY", w.age(w.Last), extra}, nil
 	})
 }
 
 func live(o options) error {
-	s, ok, err := pick(o)
-	if err != nil {
-		return err
-	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	known := map[string]bool{}
-	for _, k := range sessionsIn(projectDirFor(cwd)) {
-		known[k.File] = true
-	}
-	var f *feed
-	var w *World
-	u := &UI{follow: true}
-	open := func(s Session) error {
-		f = newFeed(s)
-		evs, err := f.poll()
+	dir, now := projectDirFor(cwd), time.Now()
+	var r roster
+	list := r.open(now, dir)
+	if o.session != "" || len(list) == 0 {
+		s, ok, err := pick(o)
 		if err != nil {
 			return err
 		}
-		w = newWorld(repoFor(o, f))
-		for _, e := range evs {
-			w.Apply(e, true)
+		if ok {
+			list = []Session{s}
 		}
-		w.RetireStale(time.Now(), staleAfter)
-		w.Settle()
-		was, err := loadDeleted(s.ID)
-		if err != nil {
-			w.say(time.Now(), w.Main, "can't tell which agents you deleted: "+err.Error(), true)
-		}
-		w.dropDeleted(was)
-		w.Settle()
-		project := f.cwd()
-		if project == "" {
-			project = cwd
-		}
-		u.post = &post{session: s.ID, project: project}
-		u.Picked, u.Open, u.Writing = false, false, false
-		return nil
 	}
-	if ok {
-		if err := open(s); err != nil {
-			return err
-		}
-	} else {
-		w = newWorld(loadRepo(cwd))
+	p, err := openProject(o, cwd, list, now)
+	if err != nil {
+		return err
 	}
+	return loop(p.u, watch(p, &r, dir))
+}
+
+// watch keeps the map of a folder up to date, except while paused.
+func watch(p *project, r *roster, dir string) func(key string, dt float64) (*World, Status, error) {
 	var lastPoll, lastScan time.Time
-	return loop(u, func(_ string, dt float64) (*World, Status, error) {
+	return func(_ string, dt float64) (*World, Status, error) {
 		now := time.Now()
-		if o.session == "" && now.Sub(lastScan) > time.Second {
+		if dt > 0 && p.o.session == "" && now.Sub(lastScan) > time.Second {
 			lastScan = now
-			// Move to a session that starts in this folder while we watch.
-			for _, n := range sessionsIn(projectDirFor(cwd)) {
-				if !known[n.File] {
-					known[n.File] = true
-					if err := open(n); err != nil {
-						return w, Status{}, err
-					}
-					break
-				}
-			}
-		}
-		if f == nil {
-			return w, Status{Mode: "WAITING", Extra: "start claude in this folder"}, nil
+			p.follow(r.open(now, dir), now)
 		}
 		if dt > 0 && now.Sub(lastPoll) > 200*time.Millisecond {
 			lastPoll = now
-			evs, err := f.poll()
-			if err != nil {
-				return w, Status{}, err
+			if err := p.poll(now); err != nil {
+				return p.w, Status{}, err
 			}
-			for _, e := range evs {
-				w.Apply(e, false)
-			}
-			w.RetireStale(now, staleAfter)
-			u.post.check(w, now)
 		}
-		st := Status{Mode: "LIVE", Extra: f.session.ID[:min(8, len(f.session.ID))]}
-		if !w.First.IsZero() {
-			st.Elapsed = now.Sub(w.First)
-		}
-		return w, st, nil
-	})
+		return p.w, p.status(now), nil
+	}
 }
 
 func frame(o options) error {
@@ -364,11 +322,11 @@ func frame(o options) error {
 	if err != nil {
 		return err
 	}
-	w := newWorld(repoFor(o, f))
+	w := newWorld(repoFor(o, f.cwd()))
 	c := newCanvas(cw, ch)
 	end := max(1, int(o.at*float64(len(evs))))
 	st := func() Status {
-		return Status{"REPLAY", w.Last.Sub(w.First), fmt.Sprintf("%d%%", end*100/len(evs))}
+		return Status{"REPLAY", w.age(w.Last), fmt.Sprintf("%d%%", end*100/len(evs))}
 	}
 	u := &UI{List: -1}
 	draw(c, w, st(), u) // sets the aspect ratio used for placement

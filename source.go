@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -97,6 +98,80 @@ func findSession(q string) (Session, error) {
 		return hits[0], nil
 	}
 	return Session{}, fmt.Errorf("%q matches %d sessions, use more of the id", q, len(hits))
+}
+
+// roster tells which sessions are open. It goes by the list that Claude Code
+// keeps of those that run: a small file for each, which is gone when it ends.
+type roster struct {
+	files map[string]entry     // what they said the last time
+	on    map[string]bool      // sessions on the list whose process is there
+	ended map[string]time.Time // when one was found to be off it
+}
+
+type entry struct {
+	PID int    `json:"pid"`
+	ID  string `json:"sessionId"`
+}
+
+// read brings the list up to date. It reports false if there is none, as with an
+// older Claude Code.
+func (r *roster) read(now time.Time) bool {
+	dir := filepath.Join(filepath.Dir(projectsDir()), "sessions")
+	_, missing := os.Stat(dir)
+	files, on := map[string]entry{}, map[string]bool{}
+	for _, f := range filesIn(dir, "*.json") {
+		e := r.files[f] // as it was, if it is only half written right now
+		var fresh entry
+		if raw, err := os.ReadFile(f); err == nil && json.Unmarshal(raw, &fresh) == nil {
+			e = fresh
+		}
+		if files[f] = e; e.PID > 1 && alive(e.PID) {
+			on[e.ID] = true
+		}
+	}
+	if r.ended == nil {
+		r.ended = map[string]time.Time{}
+	}
+	for id := range r.on {
+		if !on[id] {
+			r.ended[id] = now
+		}
+	}
+	r.files, r.on = files, on
+	return missing == nil
+}
+
+// open lists the sessions in some project folders that are in use, newest first.
+// One that isn't on the list is, as long as it writes. If it was on it before, it
+// has ended, and makes room for others in its folder at once.
+func (r *roster) open(now time.Time, dirs ...string) []Session {
+	quiet := 2 * time.Minute
+	if !r.read(now) {
+		quiet = time.Hour
+	}
+	var out []Session
+	over, busy := map[string]bool{}, map[string]bool{} // logs, and folders where one goes on
+	for _, s := range sessionsIn(dirs...) {
+		last, ended := s.Mod, r.ended[s.ID]
+		silent := now.Sub(last) >= quiet || !last.After(ended)
+		if !r.on[s.ID] && silent && now.Sub(last) < 24*time.Hour { // its agents may still be at work
+			for _, f := range agentFiles(s.File) {
+				if st, err := os.Stat(f); err == nil && st.ModTime().After(last) {
+					last = st.ModTime()
+				}
+			}
+		}
+		switch {
+		case r.on[s.ID] || now.Sub(last) < quiet && last.After(ended):
+			busy[filepath.Dir(s.File)] = true
+		case now.Sub(last) < quiet:
+			over[s.File] = true
+		default:
+			continue
+		}
+		out = append(out, s)
+	}
+	return slices.DeleteFunc(out, func(s Session) bool { return over[s.File] && busy[filepath.Dir(s.File)] })
 }
 
 const maxLine = 64 << 20 // bytes of an unfinished line to hold on to

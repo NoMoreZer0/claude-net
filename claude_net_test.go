@@ -72,16 +72,38 @@ func TestCommandPaths(t *testing.T) {
 
 func TestCallChanges(t *testing.T) {
 	for _, c := range []struct{ tool, key, value, want string }{
-		{"Edit", "file_path", "a.go", "[/p/a.go]"},
-		{"MultiEdit", "file_path", "a.go", "[/p/a.go]"},
-		{"Write", "file_path", "a.go", "[/p/a.go]"},
-		{"NotebookEdit", "notebook_path", "/p/n.ipynb", "[/p/n.ipynb]"},
-		{"Bash", "command", "rm a.go", "[]"},
+		{"Edit", "file_path", "a.go", "[{/p/a.go true}]"},
+		{"MultiEdit", "file_path", "a.go", "[{/p/a.go true}]"},
+		{"Write", "file_path", "a.go", "[{/p/a.go true}]"},
+		{"NotebookEdit", "notebook_path", "/p/n.ipynb", "[{/p/n.ipynb true}]"},
+		{"Bash", "command", "rm a.go", "[{/p/a.go false}]"},
 		{"Read", "file_path", "a.go", "[]"},
 		{"Edit", "nothing", "", "[]"},
 	} {
 		if got := fmt.Sprint(changesOf(c.tool, map[string]any{c.key: c.value}, "/p")); got != c.want {
 			t.Errorf("%s: got %s want %s", c.tool, got, c.want)
+		}
+	}
+}
+
+func TestResultSaysIfItRan(t *testing.T) {
+	for _, c := range []struct {
+		failed  bool
+		content string
+		ran     bool
+	}{
+		{false, "ok", true},
+		{true, `Exit code 1\nboom`, true},
+		{true, "The user doesn't want to proceed", false},
+	} {
+		p := newParser("", agentMeta{})
+		call := p.parse([]byte(`{"type":"assistant","cwd":"/p/src","message":{"id":"m","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"rm a.go"}}]}}`))
+		if len(call) != 1 || fmt.Sprint(call[0].Changes) != "[{/p/src/a.go false}]" {
+			t.Fatalf("call: %+v", call)
+		}
+		done := p.parse([]byte(fmt.Sprintf(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":%v,"content":"%s"}]}}`, c.failed, c.content)))
+		if len(done) != 1 || done[0].Ran != c.ran {
+			t.Errorf("%s: %+v", c.content, done)
 		}
 	}
 }

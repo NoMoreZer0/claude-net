@@ -149,6 +149,18 @@ func (p *parser) parse(line []byte) []Event {
 		}
 	}
 
+	idle := func() { // a session waits for the user again, while an agent reports back
+		if p.agent == "" {
+			add(Event{Kind: EvIdle})
+		}
+	}
+	prompt := func(text string) {
+		add(Event{Kind: EvPrompt, Label: clean(text), Text: cleanText(text)})
+		if strings.HasPrefix(text, "[Request interrupted by user") {
+			idle()
+		}
+	}
+
 	var blocks []block
 	if json.Unmarshal(r.Message.Content, &blocks) != nil {
 		var text string
@@ -159,7 +171,7 @@ func (p *parser) parse(line []byte) []Event {
 		}
 		if err == nil && r.Type == "user" &&
 			!r.IsMeta && text != "" && !strings.HasPrefix(text, "<") {
-			add(Event{Kind: EvPrompt, Label: clean(text), Text: cleanText(text)})
+			prompt(text)
 		}
 	}
 
@@ -182,7 +194,7 @@ func (p *parser) parse(line []byte) []Event {
 			if r.Type == "assistant" {
 				add(Event{Kind: EvText, Text: cleanText(b.Text)})
 			} else if !strings.HasPrefix(b.Text, "<") {
-				add(Event{Kind: EvPrompt, Label: clean(b.Text), Text: cleanText(b.Text)})
+				prompt(b.Text)
 			}
 		case "tool_use":
 			p.tools[b.ID] = b.Name
@@ -222,11 +234,15 @@ func (p *parser) parse(line []byte) []Event {
 			add(e)
 		}
 	}
-	if r.Type == "assistant" && r.Message.StopReason == "end_turn" {
-		if p.agent != "" {
-			add(Event{Kind: EvFinish})
-		} else {
-			add(Event{Kind: EvIdle})
+	if r.Type == "assistant" {
+		switch r.Message.StopReason {
+		case "end_turn":
+			if p.agent != "" {
+				add(Event{Kind: EvFinish})
+			}
+			idle()
+		case "stop_sequence": // Claude Code's own words, when a request failed
+			idle()
 		}
 	}
 	return out

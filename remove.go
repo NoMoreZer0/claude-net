@@ -35,7 +35,7 @@ func (w *World) Remove(a *Agent, delay float64) bool {
 func (w *World) unused() []*Agent {
 	var out []*Agent
 	for _, a := range w.Agents {
-		if a.State != Working && !a.leaving {
+		if a.Parent != nil && a.State != Working && !a.leaving {
 			out = append(out, a)
 		}
 	}
@@ -93,9 +93,13 @@ func (w *World) restore(a *Agent) {
 		return
 	}
 	a.gone = false
-	a.NX, a.NY = w.place() // its old spot may be taken
 	a.Born, a.Flash = w.Now, w.Now+travel
-	w.Agents = append(w.Agents, a)
+	if a.Parent == nil {
+		w.enter(a)
+	} else {
+		a.NX, a.NY = w.place(a, w.rim()) // its old spot may be taken
+		w.Agents = append(w.Agents, a)
+	}
 	for f, fn := range a.fans {
 		fs := w.files[f]
 		if fs == nil {
@@ -156,8 +160,14 @@ func (u *UI) remove(w *World, list []*Agent) {
 	if u.post == nil || len(done) == 0 { // a replay always starts complete
 		return
 	}
-	if err := saveDeleted(u.post.session, done); err != nil {
-		w.say(time.Now(), w.Main, "deleted for now, but not saved: "+err.Error(), true)
+	by := map[string][]*Agent{}
+	for _, a := range done {
+		by[u.post.of(a)] = append(by[u.post.of(a)], a)
+	}
+	for session, list := range by {
+		if err := saveDeleted(session, list); err != nil {
+			w.say(time.Now(), w.Main, "deleted for now, but not saved: "+err.Error(), true)
+		}
 	}
 }
 
@@ -167,7 +177,7 @@ func (u *UI) removeOne(w *World) {
 	switch {
 	case a == nil:
 		w.say(time.Now(), w.Main, "pick the agent to delete first", true)
-	case a == w.Main:
+	case a.Parent == nil:
 		w.say(time.Now(), a, "the main session can't be deleted", true)
 	case a.State == Working:
 		w.say(time.Now(), a, "still working, so it can't be deleted yet", true)
@@ -259,10 +269,10 @@ func saveDeleted(session string, list []*Agent) error {
 }
 
 // dropDeleted leaves out what was deleted when the session was last open.
-func (w *World) dropDeleted(was map[string]int) {
+func (w *World) dropDeleted(session string, was map[string]int) {
 	stay := w.Agents[:0]
 	for _, a := range w.Agents {
-		if n, ok := was[a.ID]; ok && len(a.calls) <= n {
+		if n, ok := was[a.ID]; ok && a.Parent != nil && a.Session == session && len(a.calls) <= n {
 			if a.State == Working { // a late result; only a new call counts
 				a.State, a.EndedAt = Done, longAgo
 			}

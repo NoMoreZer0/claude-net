@@ -29,19 +29,27 @@ type post struct {
 	pending []outgoing
 }
 
+// of is the session an agent belongs to.
+func (p *post) of(a *Agent) string {
+	if a.Session != "" {
+		return a.Session
+	}
+	return p.session
+}
+
 func (p *post) send(w *World, a *Agent, text string) error {
 	if !connected(p.project) {
 		return errors.New("not connected: run claude-net connect in " + p.project)
 	}
 	o := outgoing{agent: a, box: a.ID, m: mail{Text: text, Sent: time.Now()}}
 	switch {
-	case a == w.Main:
+	case a.Parent == nil:
 		o.box = mainBox
 	case a.State != Working:
 		o.box, o.m.For = mainBox, a.ID
 	}
 	var err error
-	if o.path, err = postMail(p.session, o.box, o.m); err == nil {
+	if o.path, err = postMail(p.of(a), o.box, o.m); err == nil {
 		p.pending = append(p.pending, o)
 	}
 	return err
@@ -72,7 +80,7 @@ func (p *post) check(w *World, now time.Time) {
 			} else if now.Sub(o.ended) > 5*time.Second && os.Rename(o.path, o.path+".moved") == nil {
 				os.Remove(o.path + ".moved")
 				o.m.For, o.box = o.agent.ID, mainBox
-				path, err := postMail(p.session, o.box, o.m)
+				path, err := postMail(p.of(o.agent), o.box, o.m)
 				if err != nil {
 					w.say(now, o.agent, "message lost: "+err.Error(), true)
 					continue
@@ -87,13 +95,13 @@ func (p *post) check(w *World, now time.Time) {
 
 func (w *World) delivered(a *Agent, viaMain bool, now time.Time) {
 	if viaMain {
-		w.Main.Flash = w.Now
+		a.main().Flash = w.Now
 		w.say(now, a, "your message reached claude, who will pass it on", false)
 		return
 	}
 	w.say(now, a, "your message was delivered", false)
 	a.Flash = w.Now
-	if a != w.Main && !a.leaving && !a.gone {
+	if a.Parent != nil && !a.leaving && !a.gone {
 		for i := 0; i < 5; i++ {
 			w.pulses = append(w.pulses, pulse{agent: a, file: -1, start: w.Now + float64(i)*0.05, dur: 0.5, inbound: true})
 		}

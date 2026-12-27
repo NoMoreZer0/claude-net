@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -232,6 +233,7 @@ func loadReplay(o options) (*feed, []Event, error) {
 	}
 	f := newFeed(s)
 	evs, err := f.poll()
+	evs = slices.DeleteFunc(evs, func(e Event) bool { return e.Kind == EvTitle }) // for one session its id is enough
 	if err == nil && len(evs) == 0 {
 		err = errors.New("that session has no activity to show")
 	}
@@ -263,7 +265,7 @@ func replay(o options) error {
 		if p.next == len(evs) {
 			extra = "end · r to replay"
 		}
-		return w, Status{"REPLAY", w.Last.Sub(w.First), extra}, nil
+		return w, Status{"REPLAY", w.age(w.Last), extra}, nil
 	})
 }
 
@@ -299,7 +301,7 @@ func live(o options) error {
 		if err != nil {
 			w.say(time.Now(), w.Main, "can't tell which agents you deleted: "+err.Error(), true)
 		}
-		w.dropDeleted(was)
+		w.dropDeleted(s.ID, was)
 		w.Settle()
 		project := f.cwd()
 		if project == "" {
@@ -347,11 +349,7 @@ func live(o options) error {
 			w.RetireStale(now, staleAfter)
 			u.post.check(w, now)
 		}
-		st := Status{Mode: "LIVE", Extra: f.session.ID[:min(8, len(f.session.ID))]}
-		if !w.First.IsZero() {
-			st.Elapsed = now.Sub(w.First)
-		}
-		return w, st, nil
+		return w, Status{"LIVE", w.age(now), f.session.ID[:min(8, len(f.session.ID))]}, nil
 	})
 }
 
@@ -368,7 +366,7 @@ func frame(o options) error {
 	c := newCanvas(cw, ch)
 	end := max(1, int(o.at*float64(len(evs))))
 	st := func() Status {
-		return Status{"REPLAY", w.Last.Sub(w.First), fmt.Sprintf("%d%%", end*100/len(evs))}
+		return Status{"REPLAY", w.age(w.Last), fmt.Sprintf("%d%%", end*100/len(evs))}
 	}
 	u := &UI{List: -1}
 	draw(c, w, st(), u) // sets the aspect ratio used for placement

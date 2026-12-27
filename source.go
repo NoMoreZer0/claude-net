@@ -274,6 +274,9 @@ func (f *feed) poll() ([]Event, error) {
 		}
 		out = append(out, evs...)
 	}
+	for i := range out {
+		out[i].Session = f.session.ID
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].T.Before(out[j].T) })
 	return out, nil
 }

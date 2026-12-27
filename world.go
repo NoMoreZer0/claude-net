@@ -32,6 +32,9 @@ type callNode struct {
 	done  bool // its result is in
 }
 
+// totals are the numbers in the header.
+type totals struct{ calls, tokens, fails int }
+
 type dust struct {
 	call   int // index into calls, or -1 for the hub (tokens written)
 	dx, dy float64
@@ -47,7 +50,8 @@ type fan struct {
 
 type Agent struct {
 	ID, Type, Desc string
-	Parent         *Agent
+	Session        string // whose agent it is
+	Parent         *Agent // nil for a main session
 	Color          RGB
 	NX, NY         float64 // rim position, -1..1 on both axes
 	Born           float64
@@ -77,8 +81,12 @@ type Agent struct {
 	size    float64 // smoothed call count, so growth is gradual
 	tokRest int
 
-	ended bool // as its log has it; State goes by the clock as well
-	rev   int  // counts changes to what is already in Log
+	title string    // main sessions only
+	began time.Time // main sessions only: the first there is in its logs
+	sum   totals    // main sessions only; includes its agents, also deleted ones
+	crew  []*Agent  // agents that left the picture with their main session
+	ended bool      // as its log has it; State goes by the clock as well
+	rev   int       // counts changes to what is already in Log
 
 	leaving bool    // deleted, and falling apart
 	left    float64 // seconds into that; negative while it waits its turn
@@ -132,8 +140,7 @@ type World struct {
 	Agents []*Agent // excludes Main, in spawn order
 	Ticker []tick
 
-	First, Last            time.Time
-	Tokens, Calls, FailCnt int
+	Last time.Time
 
 	byID   map[string]*Agent
 	byCall map[string]*Agent // launching call -> agent
@@ -145,6 +152,10 @@ type World struct {
 	room   float64        // size of clusters; less when there are many
 	rng    *rand.Rand
 
+	sessions map[string]*Agent // main hubs by session
+	arriving bool              // see arrive
+	apart    float64           // 0 when Main is in the middle, 1 when it is on the rim, like the others
+
 	changes   map[string][]lastChange // by path, the latest at the end
 	conflicts []*conflict             // in the order they were found
 }
@@ -154,9 +165,9 @@ func newWorld(repo *Repo) *World {
 		Aspect: 2, Repo: repo,
 		byID: map[string]*Agent{}, byCall: map[string]*Agent{}, calls: map[string]callRef{},
 		files: map[int]*fileState{}, colors: map[string]RGB{}, shapes: map[string]int{}, room: 1, rng: rand.New(rand.NewSource(1)),
-		changes: map[string][]lastChange{},
+		changes: map[string][]lastChange{}, sessions: map[string]*Agent{},
 	}
-	w.Main = &Agent{Type: "claude", Color: mainColor, Born: longAgo, Flash: longAgo, LabelAt: longAgo, wroteAt: longAgo, shape: shapeBall, fans: map[int]*fan{}}
+	w.Main = newMain("", mainColor)
 	w.byID[""] = w.Main
 	return w
 }
@@ -168,11 +179,15 @@ func (w *World) Apply(e Event, instant bool) {
 	if instant {
 		now = longAgo
 	}
-	if w.First.IsZero() {
-		w.First = e.T
+	if e.Kind == EvTitle {
+		w.mainOf(e.Session, now).title = e.Text
+		return
 	}
 	if e.T.After(w.Last) {
 		w.Last = e.T
+	}
+	if m := w.mainOf(e.Session, now); m.began.IsZero() {
+		m.began = e.T
 	}
 
 	if e.Kind == EvSpawn {
@@ -180,12 +195,16 @@ func (w *World) Apply(e Event, instant bool) {
 		return
 	}
 	a := w.byID[e.Agent]
+	if e.Agent == "" {
+		a = w.mainOf(e.Session, now)
+	}
 	if e.Kind == EvFail && e.CallID != "" {
 		a = w.byCall[e.CallID]
 	}
 	if a == nil {
 		return // e.g. a background shell
 	}
+	w.resume(a.main())
 	if e.T.Sub(a.LastEvent) > staleAfter { // so long that it counted as finished
 		a.Active = e.T
 	}
@@ -200,6 +219,13 @@ func (w *World) Apply(e Event, instant bool) {
 		}
 		a.open = nil
 	}
+	// A session is at work once it is told something. An agent's log doesn't say
+	// when that was, so it counts from its first call, as does a session that was
+	// woken by something else.
+	told := a.Parent == nil && (e.Kind == EvPrompt && !e.Recap || e.Kind == EvMail)
+	if a.ended && (told || e.Kind == EvCall) {
+		a.Active, a.ended = e.T, false
+	}
 	record := func(k Kind, text string) {
 		if text != "" {
 			a.Log = append(a.Log, logEntry{e.T, k, text})
@@ -209,10 +235,13 @@ func (w *World) Apply(e Event, instant bool) {
 	switch e.Kind {
 	case EvPrompt:
 		record(EvPrompt, e.Text)
-		if a == w.Main { // an agent's task is already announced by its launch
+		if a.Parent == nil { // an agent's task is already announced by its launch
 			a.Flash = now
 			w.say(e.T, a, "prompt "+e.Label, false)
 		}
+
+	case EvIdle:
+		a.ended = true
 
 	case EvMail:
 		record(EvMail, e.Text)
@@ -223,22 +252,19 @@ func (w *World) Apply(e Event, instant bool) {
 
 	case EvTokens:
 		a.Tokens += e.Tokens
-		w.Tokens += e.Tokens
+		a.main().sum.tokens += e.Tokens
 		a.tokRest += e.Tokens
 		n := a.tokRest / 400
 		a.tokRest %= 400
 		w.puff(a, -1, min(n, 12), now)
 
 	case EvCall:
-		if a.ended {
-			a.Active, a.ended = e.T, false
-		}
 		if a.State != Working { // a finished agent was sent more work
 			a.State = Working
 			a.Flash = now
 			w.restore(a)
 		}
-		w.Calls++
+		a.main().sum.calls++
 		record(EvCall, e.Tool+" "+e.Label)
 		a.Tool, a.Label, a.LabelAt = e.Tool, e.Label, now
 		idx := len(a.calls)
@@ -272,7 +298,7 @@ func (w *World) Apply(e Event, instant bool) {
 		if e.Err {
 			c := &ref.agent.calls[ref.idx]
 			c.err, c.errAt = true, now
-			w.FailCnt++
+			ref.agent.main().sum.fails++
 			record(EvFail, "failed: "+e.Text)
 			w.say(e.T, a, "tool call failed", true)
 		}
@@ -285,7 +311,7 @@ func (w *World) Apply(e Event, instant bool) {
 	case EvFinish:
 		a.ended = true
 		record(EvFinish, e.Text)
-		if a == w.Main || a.State != Working {
+		if a.Parent == nil || a.State != Working {
 			return
 		}
 		a.State, a.EndedAt = Done, now
@@ -299,12 +325,12 @@ func (w *World) Apply(e Event, instant bool) {
 
 	case EvFail:
 		a.ended = true
-		if a == w.Main || a.State == Failed {
+		if a.Parent == nil || a.State == Failed {
 			return
 		}
 		a.State, a.EndedAt = Failed, now
 		record(EvFail, "agent failed")
-		w.FailCnt++
+		a.main().sum.fails++
 		w.say(e.T, a, "FAILED: "+a.Desc, true)
 	}
 }
@@ -313,8 +339,9 @@ func (w *World) spawn(e Event, now float64) {
 	if w.byID[e.Agent] != nil {
 		return
 	}
-	parent := w.Main
-	if ref, ok := w.calls[e.CallID]; ok {
+	parent := w.mainOf(e.Session, now)
+	w.resume(parent)
+	if ref, ok := w.calls[e.CallID]; ok && ref.agent.Session == e.Session {
 		parent = ref.agent
 	}
 	col, ok := w.colors[e.AgentType]
@@ -323,11 +350,11 @@ func (w *World) spawn(e Event, now float64) {
 		w.colors[e.AgentType] = col
 	}
 	a := &Agent{
-		ID: e.Agent, Type: e.AgentType, Desc: e.Desc, Parent: parent, Color: col,
+		ID: e.Agent, Type: e.AgentType, Desc: e.Desc, Session: e.Session, Parent: parent, Color: col,
 		Born: now, Flash: now + travel, LabelAt: now + travel*0.6, LastEvent: e.T, Started: e.T, Active: e.T,
 		since: w.Now, wroteAt: longAgo, fans: map[int]*fan{},
 	}
-	a.NX, a.NY = w.place()
+	a.NX, a.NY = w.place(a, w.rim())
 	a.shape = w.shapeFor(e.AgentType)
 	a.phase, a.vary = w.rng.Float64()*20, w.rng.Float64()
 	switch lean := w.rng.Float64()*2 - 1; a.shape {
@@ -346,21 +373,26 @@ func (w *World) spawn(e Event, now float64) {
 	w.say(e.T, a, "spawned: "+e.Desc, false)
 }
 
-// place picks the free-est of many random spots on the rim.
-func (w *World) place() (float64, float64) {
-	bx, by, best := 0.0, 0.0, -1.0
+// place picks the free-est of many random spots on the rim, away from others.
+// With several sessions, an agent that has enough room stays near its own.
+func (w *World) place(a *Agent, others []*Agent) (float64, float64) {
+	bx, by, best := 0.0, 0.0, -9.0
+	home, several := a.main(), w.several()
 	for i := 0; i < 160; i++ {
 		th := w.rng.Float64() * 2 * math.Pi
 		r := 0.68 + w.rng.Float64()*0.32
 		x, y := math.Cos(th)*r*0.88, math.Sin(th)*r*0.84
 		d := 9.0
-		for _, o := range w.Agents {
+		for _, o := range others {
 			d = math.Min(d, math.Hypot((x-o.NX)*w.Aspect, y-o.NY))
+		}
+		if several && a != home {
+			d = math.Min(d, 0.6) - 0.2*math.Hypot((x-home.NX)*w.Aspect, y-home.NY)
 		}
 		if d > best {
 			bx, by, best = x, y, d
 		}
-		if len(w.Agents) == 0 {
+		if len(others) == 0 {
 			break
 		}
 	}
@@ -411,7 +443,14 @@ func (w *World) puff(a *Agent, call, n int, now float64) {
 }
 
 func (w *World) say(t time.Time, a *Agent, text string, err bool) {
-	w.Ticker = append(w.Ticker, tick{T: t, Who: a.Type, Text: text, Color: a.Color, Err: err})
+	if w.arriving {
+		return
+	}
+	who := a.Type
+	if title := w.about(a); a.Parent == nil && title != "" {
+		who = title
+	}
+	w.Ticker = append(w.Ticker, tick{T: t, Who: who, Text: text, Color: a.Color, Err: err})
 	if len(w.Ticker) > 8 {
 		w.Ticker = w.Ticker[1:]
 	}
@@ -422,6 +461,7 @@ func (w *World) Step(dt float64) {
 	w.Now += dt
 	k := 1 - math.Exp(-dt*4)
 	w.room += (w.roomFor() - w.room) * k
+	w.apart += (w.apartFor() - w.apart) * k
 	w.Main.size += (float64(len(w.Main.calls)) - w.Main.size) * k
 	for _, a := range w.Agents {
 		a.size += (float64(len(a.calls)) - a.size) * k
@@ -446,9 +486,16 @@ func (w *World) roomFor() float64 {
 	return math.Max(0.6, math.Min(1, math.Sqrt(14/float64(max(1, len(w.Agents))))))
 }
 
+func (w *World) apartFor() float64 {
+	if w.several() {
+		return 1
+	}
+	return 0
+}
+
 // Settle finishes gradual growth after history was loaded.
 func (w *World) Settle() {
-	w.room = w.roomFor()
+	w.room, w.apart = w.roomFor(), w.apartFor()
 	for _, a := range append([]*Agent{w.Main}, w.Agents...) {
 		a.size = float64(len(a.calls))
 	}
@@ -458,16 +505,52 @@ func (w *World) Settle() {
 // interrupted. New activity brings them back.
 func (w *World) RetireStale(now time.Time, after time.Duration) {
 	for _, a := range w.Agents {
-		if a.State == Working && now.Sub(a.LastEvent) > after {
+		if a.Parent != nil && a.State == Working && now.Sub(a.LastEvent) > after {
 			a.State, a.EndedAt = Done, longAgo
 		}
 	}
 }
 
+// totals adds up the sessions that are in the picture.
+func (w *World) totals() totals {
+	var t totals
+	for _, m := range w.mains() {
+		t.calls += m.sum.calls
+		t.tokens += m.sum.tokens
+		t.fails += m.sum.fails
+	}
+	return t
+}
+
+// age is for how long, at some time, the sessions in the picture have been going on.
+func (w *World) age(t time.Time) time.Duration {
+	var first time.Time
+	for _, m := range w.mains() {
+		if first.IsZero() || !m.began.IsZero() && m.began.Before(first) {
+			first = m.began
+		}
+	}
+	if first.IsZero() {
+		return 0
+	}
+	return t.Sub(first)
+}
+
 func (w *World) Active() int {
 	n := 0
 	for _, a := range w.Agents {
-		if a.State == Working {
+		if a.Parent != nil && a.State == Working {
+			n++
+		}
+	}
+	return n
+}
+
+// subagents counts all but the main hubs.
+func (w *World) subagents() int {
+	n := 0
+	for _, a := range w.Agents {
+		if a.Parent != nil {
 			n++
 		}
 	}
@@ -483,8 +566,8 @@ func clamp01(t float64) float64 { return math.Max(0, math.Min(1, t)) }
 
 // hub is where an agent is now; new agents fly out from their parent.
 func (w *World) hub(a *Agent) (float64, float64) {
-	if a.Parent == nil {
-		return 0, 0
+	if a == w.Main {
+		return a.NX * w.apart, a.NY * w.apart
 	}
 	t := easeOut((w.Now - a.Born) / travel)
 	out := 1.0
@@ -494,18 +577,19 @@ func (w *World) hub(a *Agent) (float64, float64) {
 	if t >= 1 {
 		return a.NX * out, a.NY * out
 	}
-	px, py := w.hub(a.Parent)
+	px, py := 0.0, 0.0
+	if a.Parent != nil {
+		px, py = w.hub(a.Parent)
+	}
 	return px + (a.NX-px)*t, py + (a.NY-py)*t
 }
 
 // radius of an agent's cluster, relative to half the short side of the screen.
 func (w *World) radius(a *Agent) float64 {
-	r := 0.055 + 0.021*math.Sqrt(a.size)
-	if a != w.Main {
-		r = math.Min(0.11+0.021*math.Sqrt(a.size), 0.3) * w.room
-	}
-	if a == w.Main {
-		return math.Min(r*1.6, 0.42)
+	r := math.Min(0.11+0.021*math.Sqrt(a.size), 0.3) * w.room
+	if a == w.Main { // larger in the middle
+		mid := math.Min((0.055+0.021*math.Sqrt(a.size))*1.6, 0.42)
+		return mid + (r-mid)*w.apart
 	}
 	switch a.State {
 	case Done:
@@ -542,7 +626,7 @@ func (w *World) thinking(a *Agent) (float64, bool) {
 		}
 	}
 	t := w.Now - a.since
-	if a.State != Working || a.Idle || a.LastEvent.IsZero() || a == w.Main && t > 120 {
+	if a.State != Working || a.Idle || a.LastEvent.IsZero() || a.Parent == nil && t > 120 {
 		return 0, false
 	}
 	return t, true

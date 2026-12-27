@@ -23,18 +23,20 @@ const (
 	EvFinish
 	EvFail
 	EvPrompt
-	EvText // the agent writing prose
-	EvMail // a message sent from claude-net arriving
-	EvIdle // the main session ended its turn
+	EvText  // the agent writing prose
+	EvMail  // a message sent from claude-net arriving
+	EvIdle  // the main session ended its turn
+	EvTitle // Claude Code found a title for the session
 
 	EvConflict // two agents changed the same file; no log says so, the world finds out
 )
 
 type Event struct {
-	T      time.Time
-	Kind   Kind
-	Agent  string // "" is the main session
-	CallID string // tool call; for EvSpawn/EvFail the call that launched the agent
+	T       time.Time
+	Kind    Kind
+	Session string // whose logs it comes from
+	Agent   string // "" is the main session
+	CallID  string // tool call; for EvSpawn/EvFail the call that launched the agent
 
 	Tool, Label string
 	Paths       []string // absolute paths the call names
@@ -43,6 +45,7 @@ type Event struct {
 	Lines       int
 	Err         bool
 	Ran         bool // for EvResult: the call was carried out, even if it failed
+	Recap       bool // for EvPrompt: only a summary of what came before
 	Tokens      int
 	Text        string // full multi-line text: a task, prose, a report, an error
 
@@ -66,8 +69,10 @@ type record struct {
 	Timestamp time.Time `json:"timestamp"`
 	Cwd       string    `json:"cwd"`
 	IsMeta    bool      `json:"isMeta"`
+	IsSummary bool      `json:"isCompactSummary"`
 	Operation string    `json:"operation"`
 	Content   any       `json:"content"`
+	Title     string    `json:"aiTitle"`
 	// Attachment content is a list of strings for the hook output we look for.
 	Attachment *struct {
 		Type    string `json:"type"`
@@ -104,6 +109,8 @@ type parser struct {
 	tools   map[string]string // call id -> tool name
 	tokens  map[string]int    // message id -> output tokens already reported
 	report  string            // final report, until its delivery is confirmed
+	title   string
+	at      time.Time // of the latest record that has a time
 }
 
 func newParser(agent string, meta agentMeta) *parser {
@@ -114,6 +121,16 @@ func (p *parser) parse(line []byte) []Event {
 	var r record
 	if json.Unmarshal(line, &r) != nil {
 		return nil
+	}
+	if !r.Timestamp.IsZero() {
+		p.at = r.Timestamp
+	}
+	if r.Type == "ai-title" { // logged again and again, without a time
+		if p.agent != "" || p.at.IsZero() || r.Title == p.title {
+			return nil
+		}
+		p.title = r.Title
+		return []Event{{T: p.at, Kind: EvTitle, Text: clean(r.Title)}}
 	}
 	if r.Cwd != "" {
 		p.cwd = r.Cwd
@@ -155,7 +172,7 @@ func (p *parser) parse(line []byte) []Event {
 		}
 	}
 	prompt := func(text string) {
-		add(Event{Kind: EvPrompt, Label: clean(text), Text: cleanText(text)})
+		add(Event{Kind: EvPrompt, Label: clean(text), Text: cleanText(text), Recap: r.IsSummary})
 		if strings.HasPrefix(text, "[Request interrupted by user") {
 			idle()
 		}

@@ -174,7 +174,7 @@ func TestWorldAgentLife(t *testing.T) {
 	w.Apply(ev(EvFinish, "x", ""), false)
 	w.Apply(ev(EvFail, "", "c2"), false) // failure reported by launching call
 	w.Apply(ev(EvFail, "a-background-shell", ""), false)
-	if w.Active() != 0 || w.byID["y"].State != Failed || w.FailCnt != 1 {
+	if w.Active() != 0 || w.byID["y"].State != Failed || w.totals().fails != 1 {
 		t.Fatal("endings are wrong")
 	}
 	w.Apply(ev(EvCall, "x", "c3"), false)

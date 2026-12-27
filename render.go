@@ -192,7 +192,7 @@ func (v *view) core() {
 
 // tether ties an agent to whoever launched it.
 func (v *view) tether(a *Agent) {
-	if a.State == Failed {
+	if a.State == Failed || a.Parent == nil {
 		return
 	}
 	x0, y0 := v.hub(v.w.launcher(a))
@@ -210,7 +210,7 @@ func (v *view) tether(a *Agent) {
 }
 
 func (v *view) cluster(a *Agent) {
-	w := v.w
+	w, mid := v.w, v.w.middle(a)
 	nx, ny := w.hub(a)
 	hx, hy := v.hub(a)
 	live := a.State == Working
@@ -315,7 +315,7 @@ func (v *view) cluster(a *Agent) {
 		} else if heat > 0.3 {
 			size = 1
 		}
-		if v.cam.z > 1.6 && a != w.Main {
+		if v.cam.z > 1.6 && !mid {
 			size = math.Max(size, 1)
 		}
 		v.c.disc(lNode, x, y, size, c)
@@ -325,7 +325,7 @@ func (v *view) cluster(a *Agent) {
 	}
 	for i := range a.dust {
 		d := &a.dust[i]
-		if w.Now < d.born || a != w.Main && v.cam.z < 1.6 && i%3 > 0 { // small clusters stay crisp
+		if w.Now < d.born || !mid && v.cam.z < 1.6 && i%3 > 0 { // small clusters stay crisp
 			continue
 		}
 		ox, oy := w.dustPos(a, d)
@@ -345,7 +345,7 @@ func (v *view) cluster(a *Agent) {
 		}
 	}
 	r := math.Min(1.2+math.Sqrt(float64(a.Tokens))/110, 3.6)*math.Sqrt(v.cam.z) + 1.5*flash
-	if a != w.Main {
+	if !mid {
 		r = math.Max(r, 2)
 	}
 	if t, ok := w.thinking(a); ok && broken == 0 { // breathing
@@ -380,7 +380,7 @@ func (v *view) hubMark(shape int, x, y, r float64, col RGB) {
 // there, so that they don't hide the shape.
 func (v *view) edge(a *Agent, x, y float64) (float64, float64) {
 	hx, hy := v.hub(a)
-	if a == v.w.Main {
+	if v.w.middle(a) {
 		return hx, hy
 	}
 	d := math.Hypot(x-hx, y-hy)
@@ -524,15 +524,19 @@ func (v *view) pulse(p pulse) {
 
 func (v *view) labels() {
 	w := v.w
-	// Newest first: they win when space runs out. The main hub always gets one.
+	// Newest first: they win when space runs out. A main hub always gets one.
 	var list []*Agent
-	if v.sel != nil && v.sel != w.Main {
+	if v.sel != nil {
 		list = append(list, v.sel)
 	}
-	list = append(list, w.Main)
+	for _, a := range w.mains() {
+		if a != v.sel {
+			list = append(list, a)
+		}
+	}
 	for i := len(w.Agents) - 1; i >= 0; i-- {
-		if w.Agents[i] != v.sel {
-			list = append(list, w.Agents[i])
+		if a := w.Agents[i]; a != v.sel && a.Parent != nil {
+			list = append(list, a)
 		}
 	}
 	// Labels must not sit on other working hubs either.
@@ -548,8 +552,8 @@ func (v *view) labels() {
 			continue
 		}
 		head, sub := a.Type, a.Tool+" "+a.Label
-		if a != w.Main {
-			head += " · " + a.Desc
+		if about := w.about(a); about != "" || a.Parent != nil {
+			head += " · " + about
 		}
 		col := a.Color
 		if a.Idle {
@@ -573,7 +577,7 @@ func (v *view) labels() {
 		x, y := v.hub(a)
 		hx, hy := int(x)/2, int(y)/4
 		rad := w.radius(a) * v.unit
-		if a == w.Main {
+		if w.middle(a) {
 			rad = 4
 		} else {
 			rad *= v.cam.z
@@ -680,14 +684,15 @@ func (v *view) hud(st Status, full bool) {
 		x = v.c.print(x+3, 0, n, c)
 		x = v.c.print(x+1, 0, label, textDim)
 	}
-	item(fmt.Sprintf("%d/%d", w.Active(), len(w.Agents)), "agents working", textBright)
-	item(fmt.Sprint(w.Calls), "calls", textBright)
-	item(human(w.Tokens), "tokens written", textBright)
+	item(fmt.Sprintf("%d/%d", w.Active(), w.subagents()), "agents working", textBright)
+	sum := w.totals()
+	item(fmt.Sprint(sum.calls), "calls", textBright)
+	item(human(sum.tokens), "tokens written", textBright)
 	fc := textBright
-	if w.FailCnt > 0 {
+	if sum.fails > 0 {
 		fc = crimson
 	}
-	item(fmt.Sprint(w.FailCnt), "failures", fc)
+	item(fmt.Sprint(sum.fails), "failures", fc)
 	if n := len(w.clashes()); n == 1 {
 		v.c.print(x+3, 0, "1 conflict", yellow)
 	} else if n > 1 {

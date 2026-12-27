@@ -145,7 +145,7 @@ func TestDeletedIsRemembered(t *testing.T) {
 
 	again := crowd()
 	was, _ := loadDeleted("s")
-	again.dropDeleted(was)
+	again.dropDeleted("", was)
 	if ids(again) != "w" {
 		t.Fatalf("after a restart: %s", ids(again))
 	}
@@ -153,14 +153,14 @@ func TestDeletedIsRemembered(t *testing.T) {
 	busy := crowd()
 	busy.Apply(ev(EvCall, "x", "more"), true)
 	busy.Apply(ev(EvFinish, "x", ""), true)
-	busy.dropDeleted(was)
+	busy.dropDeleted("", was)
 	if ids(busy) != "w x" {
 		t.Fatalf("after more work: %s", ids(busy))
 	}
 	// A late result makes an agent look busy, but is not new work.
 	late := crowd()
 	late.byID["x"].State = Working
-	late.dropDeleted(was)
+	late.dropDeleted("", was)
 	if ids(late) != "w" {
 		t.Fatalf("after a late result: %s", ids(late))
 	}

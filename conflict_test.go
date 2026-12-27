@@ -452,7 +452,7 @@ func neighbours() *World {
 
 // mapView is a view of the map alone, moved by some dots.
 func mapView(w *World, dx, dy float64) *view {
-	return &view{c: newCanvas(200, 50), w: w, cx: 200 + dx, cy: 100 + dy, hw: 200, hh: 100, unit: 100, cam: camera{0, 0, 1}, x1: 200}
+	return &view{c: newCanvas(200, 50), w: w, cx: 200 + dx, cy: 100 + dy, hw: 200, hh: 100, unit: 100, cam: camera{0, 0, 1}, x1: 200, y0: 1, y1: 47}
 }
 
 // everyPlace has all the places in a cell, each rounded down and up.

@@ -88,6 +88,9 @@ type hubHit struct {
 
 func (u *UI) listShown(w int) bool { return u.List > 0 || u.List == 0 && w >= minListWidth }
 
+// listFits tells whether the list is on a screen of some size.
+func (u *UI) listFits(w, h int) bool { return h > tickerRows+6 && w > listWidth+20 && u.listShown(w) }
+
 // order lists agents as the sidebar does: main, working, then finished, newest
 // first. Each session has its own below it.
 func order(w *World) []*Agent {

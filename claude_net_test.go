@@ -70,6 +70,22 @@ func TestCommandPaths(t *testing.T) {
 	}
 }
 
+func TestCallChanges(t *testing.T) {
+	for _, c := range []struct{ tool, key, value, want string }{
+		{"Edit", "file_path", "a.go", "[/p/a.go]"},
+		{"MultiEdit", "file_path", "a.go", "[/p/a.go]"},
+		{"Write", "file_path", "a.go", "[/p/a.go]"},
+		{"NotebookEdit", "notebook_path", "/p/n.ipynb", "[/p/n.ipynb]"},
+		{"Bash", "command", "rm a.go", "[]"},
+		{"Read", "file_path", "a.go", "[]"},
+		{"Edit", "nothing", "", "[]"},
+	} {
+		if got := fmt.Sprint(changesOf(c.tool, map[string]any{c.key: c.value}, "/p")); got != c.want {
+			t.Errorf("%s: got %s want %s", c.tool, got, c.want)
+		}
+	}
+}
+
 func testRepo() *Repo {
 	r := buildRepo("/p", []string{"a.go", "src/b.go"})
 	r.layout()
@@ -94,6 +110,29 @@ func TestRepoFindAndCollapse(t *testing.T) {
 	big := buildRepo("/p", many)
 	if len(big.Nodes) != 101 { // root + 50 folders + 50 subfolders
 		t.Fatalf("collapsed to %d nodes", len(big.Nodes))
+	}
+}
+
+func TestNodeFor(t *testing.T) {
+	w := newWorld(testRepo())
+	for _, c := range []struct {
+		path string
+		grow bool
+		want string
+	}{
+		{"/p/a.go", false, "a.go"},
+		{"/p/src/new.go", false, ""}, // it could be any word of a command
+		{"/p/src/new.go", true, "src/new.go"},
+		{"/p", true, ""},
+		{"/etc/hosts", true, ""},
+	} {
+		got := ""
+		if n, ok := w.nodeFor(c.path, c.grow); ok {
+			got = w.Repo.Nodes[n].Path
+		}
+		if got != c.want {
+			t.Errorf("%s: got %q want %q", c.path, got, c.want)
+		}
 	}
 }
 
@@ -129,6 +168,14 @@ func TestDrawAnySize(t *testing.T) {
 	e.Paths, e.Explicit = []string{"/p/a.go", "/p/new.go", "/etc/hosts"}, true
 	w.Apply(e, false)
 	w.Apply(Event{Kind: EvTokens, Agent: "x", Tokens: 1e6}, false)
+	drawAnySize(w, func(*Canvas, *UI) {})
+	w.Apply(ev(EvFail, "x", ""), false)
+	w.Step(0.3)
+	draw(newCanvas(80, 24), w, Status{}, &UI{})
+}
+
+// drawAnySize draws a world on screens of many sizes, also with agent x open.
+func drawAnySize(w *World, check func(*Canvas, *UI)) {
 	for i, s := range [][2]int{{1, 1}, {3, 9}, {20, 6}, {60, 5}, {400, 120}, {80, 24}, {1, 1}, {3, 9}, {45, 8}, {60, 7}, {400, 120}, {80, 24}} {
 		c := newCanvas(s[0], s[1])
 		u := &UI{List: 1, follow: true}
@@ -138,12 +185,10 @@ func TestDrawAnySize(t *testing.T) {
 		for i := 0; i < 40; i++ {
 			w.Step(0.05)
 			draw(c, w, Status{Mode: "LIVE"}, u)
+			check(c, u)
 			c.flush()
 		}
 	}
-	w.Apply(ev(EvFail, "x", ""), false)
-	w.Step(0.3)
-	draw(newCanvas(80, 24), w, Status{}, &UI{})
 }
 
 func TestFlushOnlyRedrawsChanges(t *testing.T) {

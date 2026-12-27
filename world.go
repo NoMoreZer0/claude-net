@@ -60,6 +60,7 @@ type Agent struct {
 	LabelAt        float64
 	LastEvent      time.Time
 	Started        time.Time
+	Active         time.Time // when it was last given work
 	Log            []logEntry
 
 	calls   []callNode
@@ -75,6 +76,9 @@ type Agent struct {
 	touches int
 	size    float64 // smoothed call count, so growth is gradual
 	tokRest int
+
+	ended bool // as its log has it; State goes by the clock as well
+	rev   int  // counts changes to what is already in Log
 
 	leaving bool    // deleted, and falling apart
 	left    float64 // seconds into that; negative while it waits its turn
@@ -102,18 +106,20 @@ type tick struct {
 	Text  string
 	Color RGB
 	Err   bool
+	Warn  bool
 }
 
 // logEntry is one step of an agent's history, shown when it is opened.
 type logEntry struct {
 	T    time.Time
-	Kind Kind // EvPrompt, EvText, EvCall, EvFail, EvFinish or EvMail
+	Kind Kind // EvPrompt, EvText, EvCall, EvFail, EvFinish, EvMail or EvConflict
 	Text string
 }
 
 type callRef struct {
-	agent *Agent
-	idx   int
+	agent   *Agent
+	idx     int
+	changes []string
 }
 
 // World holds what is on screen. Positions are functions of time, not of
@@ -138,6 +144,9 @@ type World struct {
 	shapes map[string]int // by agent type
 	room   float64        // size of clusters; less when there are many
 	rng    *rand.Rand
+
+	changes   map[string][]lastChange // by path, the latest at the end
+	conflicts []*conflict             // in the order they were found
 }
 
 func newWorld(repo *Repo) *World {
@@ -145,6 +154,7 @@ func newWorld(repo *Repo) *World {
 		Aspect: 2, Repo: repo,
 		byID: map[string]*Agent{}, byCall: map[string]*Agent{}, calls: map[string]callRef{},
 		files: map[int]*fileState{}, colors: map[string]RGB{}, shapes: map[string]int{}, room: 1, rng: rand.New(rand.NewSource(1)),
+		changes: map[string][]lastChange{},
 	}
 	w.Main = &Agent{Type: "claude", Color: mainColor, Born: longAgo, Flash: longAgo, LabelAt: longAgo, wroteAt: longAgo, shape: shapeBall, fans: map[int]*fan{}}
 	w.byID[""] = w.Main
@@ -175,6 +185,9 @@ func (w *World) Apply(e Event, instant bool) {
 	}
 	if a == nil {
 		return // e.g. a background shell
+	}
+	if e.T.Sub(a.LastEvent) > staleAfter { // so long that it counted as finished
+		a.Active = e.T
 	}
 	a.LastEvent, a.since = e.T, w.Now
 	if a.Started.IsZero() {
@@ -217,6 +230,9 @@ func (w *World) Apply(e Event, instant bool) {
 		w.puff(a, -1, min(n, 12), now)
 
 	case EvCall:
+		if a.ended {
+			a.Active, a.ended = e.T, false
+		}
 		if a.State != Working { // a finished agent was sent more work
 			a.State = Working
 			a.Flash = now
@@ -227,20 +243,13 @@ func (w *World) Apply(e Event, instant bool) {
 		a.Tool, a.Label, a.LabelAt = e.Tool, e.Label, now
 		idx := len(a.calls)
 		a.calls = append(a.calls, callNode{name: e.Tool + " " + e.Label, born: now})
-		w.calls[e.CallID] = callRef{a, idx}
+		w.calls[e.CallID] = callRef{a, idx, e.Changes}
 		a.open = append(a.open, idx)
 		hits := 0
 		for _, p := range e.Paths {
-			f, near, inside := w.Repo.Find(p)
-			if !inside || (f < 0 && !e.Explicit) || f == 0 {
+			f, ok := w.nodeFor(p, e.Explicit)
+			if !ok {
 				continue
-			}
-			if f < 0 {
-				if len(w.Repo.Nodes) < maxCoreNodes+400 {
-					f = w.Repo.Grow(p, near, w.rng)
-				} else {
-					f = near
-				}
 			}
 			w.touch(a, f, now, instant)
 			if hits++; hits >= 12 {
@@ -267,8 +276,14 @@ func (w *World) Apply(e Event, instant bool) {
 			record(EvFail, "failed: "+e.Text)
 			w.say(e.T, a, "tool call failed", true)
 		}
+		if !e.Err {
+			for _, p := range ref.changes {
+				w.changed(ref.agent, p, e.T)
+			}
+		}
 
 	case EvFinish:
+		a.ended = true
 		record(EvFinish, e.Text)
 		if a == w.Main || a.State != Working {
 			return
@@ -283,6 +298,7 @@ func (w *World) Apply(e Event, instant bool) {
 		}
 
 	case EvFail:
+		a.ended = true
 		if a == w.Main || a.State == Failed {
 			return
 		}
@@ -308,7 +324,7 @@ func (w *World) spawn(e Event, now float64) {
 	}
 	a := &Agent{
 		ID: e.Agent, Type: e.AgentType, Desc: e.Desc, Parent: parent, Color: col,
-		Born: now, Flash: now + travel, LabelAt: now + travel*0.6, LastEvent: e.T, Started: e.T,
+		Born: now, Flash: now + travel, LabelAt: now + travel*0.6, LastEvent: e.T, Started: e.T, Active: e.T,
 		since: w.Now, wroteAt: longAgo, fans: map[int]*fan{},
 	}
 	a.NX, a.NY = w.place()
@@ -351,6 +367,21 @@ func (w *World) place() (float64, float64) {
 	return bx, by
 }
 
+// nodeFor is the dot that stands for a file of the project. A file that isn't on
+// the map yet is added if grow is set.
+func (w *World) nodeFor(path string, grow bool) (int, bool) {
+	f, near, inside := w.Repo.Find(path)
+	switch {
+	case !inside || f == 0 || f < 0 && !grow:
+		return 0, false
+	case f > 0:
+		return f, true
+	case len(w.Repo.Nodes) < maxCoreNodes+400:
+		return w.Repo.Grow(path, near, w.rng), true
+	}
+	return near, true
+}
+
 func (w *World) touch(a *Agent, f int, now float64, instant bool) {
 	fs := w.files[f]
 	if fs == nil {
@@ -380,7 +411,7 @@ func (w *World) puff(a *Agent, call, n int, now float64) {
 }
 
 func (w *World) say(t time.Time, a *Agent, text string, err bool) {
-	w.Ticker = append(w.Ticker, tick{t, a.Type, text, a.Color, err})
+	w.Ticker = append(w.Ticker, tick{T: t, Who: a.Type, Text: text, Color: a.Color, Err: err})
 	if len(w.Ticker) > 8 {
 		w.Ticker = w.Ticker[1:]
 	}

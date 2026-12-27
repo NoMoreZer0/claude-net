@@ -20,13 +20,22 @@ func sec(s int, e Event) Event {
 func changeEvents(s int, agent, path string) []Event {
 	id := fmt.Sprint(agent, s, path)
 	call, done := ev(EvCall, agent, id), ev(EvResult, agent, id)
-	call.Changes = []string{path}
+	call.Changes, done.Ran = []change{{path, true}}, true
 	call.Paths, call.Explicit = []string{path}, true
 	return []Event{sec(s, call), sec(s, done)}
 }
 
 func changeFile(w *World, s int, agent, path string) {
 	for _, e := range changeEvents(s, agent, path) {
+		w.Apply(e, true)
+	}
+}
+
+// guessFile is a change like that, but it was read out of a shell command.
+func guessFile(w *World, s int, agent, path string) {
+	evs := changeEvents(s, agent, path)
+	evs[0].Changes[0].sure, evs[0].Explicit = false, false
+	for _, e := range evs {
 		w.Apply(e, true)
 	}
 }
@@ -135,14 +144,25 @@ func TestFoldedFolderIsNotAConflict(t *testing.T) {
 }
 
 func TestOnlyRealChangesCount(t *testing.T) {
-	w := play(testRepo(), "x edits 5")
-	evs := changeEvents(9, "y", "/p/a.go")
-	evs[1].Err = true
-	for _, e := range evs {
-		w.Apply(e, true)
-	}
-	if got := clashText(w); got != "" {
-		t.Errorf("the second edit failed: %q", got)
+	for _, c := range []struct {
+		sure, ran bool
+		want      string
+	}{
+		{true, false, ""},
+		{true, true, ""},
+		{false, false, ""},
+		{false, true, "a.go x5>y9"}, // it may have written before it failed
+	} {
+		w := play(testRepo(), "x edits 5")
+		evs := changeEvents(9, "y", "/p/a.go")
+		evs[0].Changes[0].sure = c.sure
+		evs[1].Err, evs[1].Ran = true, c.ran
+		for _, e := range evs {
+			w.Apply(e, true)
+		}
+		if got := clashText(w); got != c.want {
+			t.Errorf("%+v: got %q", c, got)
+		}
 	}
 }
 
@@ -193,19 +213,19 @@ func TestConflictText(t *testing.T) {
 		w.Apply(x, true)
 		w.Apply(y, true)
 		changeFile(w, 5, "x", "/p/a.go")
-		changeFile(w, 9, "y", "/p/a.go")
+		guessFile(w, 9, "y", "/p/a.go")
 		return w
 	}
 	w := start("tester", "Check it")
 	x, y := w.byID["x"], w.byID["y"]
 	last := w.Ticker[len(w.Ticker)-1]
-	if last.Who != "developer" || !last.Warn || last.Text != "! a.go edited, tester edited it "+at(5) {
+	if last.Who != "developer" || !last.Warn || last.Text != "! a.go probably edited, tester edited it "+at(5) {
 		t.Errorf("%+v", last)
 	}
-	if got := conflictLog(x); len(got) != 1 || got[0] != "! a.go edited "+at(5)+", developer edited it "+at(9) {
+	if got := conflictLog(x); len(got) != 1 || got[0] != "! a.go edited "+at(5)+", developer probably edited it "+at(9) {
 		t.Errorf("x: %q", got)
 	}
-	if got := conflictLog(y); len(got) != 1 || got[0] != "! a.go edited "+at(9)+", tester edited it "+at(5) {
+	if got := conflictLog(y); len(got) != 1 || got[0] != "! a.go probably edited "+at(9)+", tester edited it "+at(5) {
 		t.Errorf("y: %q", got)
 	}
 
@@ -233,7 +253,7 @@ func TestConflictText(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 	w = start("tester", "Check it", "developer", "developer")
-	if got := conflictLog(w.byID["x"]); !strings.Contains(got[0], `developer "Write it" edited it`) {
+	if got := conflictLog(w.byID["x"]); !strings.Contains(got[0], `developer "Write it" probably edited it`) {
 		t.Errorf("there are three developers: %q", got)
 	}
 	if last := w.Ticker[len(w.Ticker)-1].Text; !strings.Contains(last, "tester edited it") {
@@ -266,11 +286,13 @@ func TestLongPathKeepsItsEnd(t *testing.T) {
 
 func TestConflictIsOnTheMap(t *testing.T) {
 	w := play(testRepo(), "x edits 5 /p/src/b.go, y edits 9 /p/src/b.go, x edits 11 /p/src/new.go, y edits 12 /p/src/new.go")
+	guessFile(w, 13, "x", "/p/src/named.go") // only commands name this one, so it gets its dot now
+	guessFile(w, 14, "y", "/p/src/named.go")
 	var got []string
 	for _, c := range w.clashes() {
 		got = append(got, w.Repo.Nodes[c.node].Path)
 	}
-	if !slices.Equal(got, []string{"src/new.go", "src/b.go"}) {
+	if !slices.Equal(got, []string{"src/named.go", "src/new.go", "src/b.go"}) {
 		t.Fatal(got)
 	}
 }
@@ -430,7 +452,7 @@ func neighbours() *World {
 
 // mapView is a view of the map alone, moved by some dots.
 func mapView(w *World, dx, dy float64) *view {
-	return &view{c: newCanvas(200, 50), w: w, cx: 200 + dx, cy: 100 + dy, hw: 200, hh: 100, unit: 100, cam: camera{0, 0, 1}, x1: 200}
+	return &view{c: newCanvas(200, 50), w: w, cx: 200 + dx, cy: 100 + dy, hw: 200, hh: 100, unit: 100, cam: camera{0, 0, 1}, x1: 200, y0: 1, y1: 47}
 }
 
 // everyPlace has all the places in a cell, each rounded down and up.
@@ -534,6 +556,10 @@ func TestRingShowsItsFile(t *testing.T) {
 		})
 	}
 	check(neighbours())
+	unknown := play(testRepo(), "x says 2") // only commands name the file, so it isn't on the map yet
+	guessFile(unknown, 5, "x", "/p/new.go")
+	guessFile(unknown, 9, "y", "/p/new.go")
+	check(unknown)
 }
 
 func TestConflictInHistory(t *testing.T) {

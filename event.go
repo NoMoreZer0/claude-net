@@ -23,29 +23,39 @@ const (
 	EvFinish
 	EvFail
 	EvPrompt
-	EvText // the agent writing prose
-	EvMail // a message sent from claude-net arriving
-	EvIdle // the main session ended its turn
+	EvText  // the agent writing prose
+	EvMail  // a message sent from claude-net arriving
+	EvIdle  // the main session ended its turn
+	EvTitle // Claude Code found a title for the session
 
 	EvConflict // two agents changed the same file; no log says so, the world finds out
 )
 
 type Event struct {
-	T      time.Time
-	Kind   Kind
-	Agent  string // "" is the main session
-	CallID string // tool call; for EvSpawn/EvFail the call that launched the agent
+	T       time.Time
+	Kind    Kind
+	Session string // whose logs it comes from
+	Agent   string // "" is the main session
+	CallID  string // tool call; for EvSpawn/EvFail the call that launched the agent
 
 	Tool, Label string
 	Paths       []string // absolute paths the call names
 	Explicit    bool     // Paths come from a file argument, not from scanning a command
-	Changes     []string // absolute paths of the files the call writes to
+	Changes     []change // files the call writes to
 	Lines       int
 	Err         bool
+	Ran         bool // for EvResult: the call was carried out, even if it failed
+	Recap       bool // for EvPrompt: only a summary of what came before
 	Tokens      int
 	Text        string // full multi-line text: a task, prose, a report, an error
 
 	AgentType, Desc string
+}
+
+// change is a file that a call writes to, moves or deletes.
+type change struct {
+	path string // absolute
+	sure bool   // an edit tool names it; from a shell command it is a guess
 }
 
 type agentMeta struct {
@@ -56,11 +66,14 @@ type agentMeta struct {
 
 type record struct {
 	Type      string    `json:"type"`
+	UUID      string    `json:"uuid"`
 	Timestamp time.Time `json:"timestamp"`
 	Cwd       string    `json:"cwd"`
 	IsMeta    bool      `json:"isMeta"`
+	IsSummary bool      `json:"isCompactSummary"`
 	Operation string    `json:"operation"`
 	Content   any       `json:"content"`
+	Title     string    `json:"aiTitle"`
 	// Attachment content is a list of strings for the hook output we look for.
 	Attachment *struct {
 		Type    string `json:"type"`
@@ -97,6 +110,11 @@ type parser struct {
 	tools   map[string]string // call id -> tool name
 	tokens  map[string]int    // message id -> output tokens already reported
 	report  string            // final report, until its delivery is confirmed
+	title   string
+	at      time.Time // of the latest record that has a time
+
+	session string
+	seen    map[string]string // see feed.share
 }
 
 func newParser(agent string, meta agentMeta) *parser {
@@ -107,6 +125,28 @@ func (p *parser) parse(line []byte) []Event {
 	var r record
 	if json.Unmarshal(line, &r) != nil {
 		return nil
+	}
+	out := p.events(r)
+	if p.seen != nil && r.UUID != "" {
+		if first, ok := p.seen[r.UUID]; !ok {
+			p.seen[r.UUID] = p.session
+		} else if first != p.session {
+			return nil
+		}
+	}
+	return out
+}
+
+func (p *parser) events(r record) []Event {
+	if !r.Timestamp.IsZero() {
+		p.at = r.Timestamp
+	}
+	if r.Type == "ai-title" { // logged again and again, without a time
+		if p.agent != "" || p.at.IsZero() || r.Title == p.title {
+			return nil
+		}
+		p.title = r.Title
+		return []Event{{T: p.at, Kind: EvTitle, Text: clean(r.Title)}}
 	}
 	if r.Cwd != "" {
 		p.cwd = r.Cwd
@@ -142,6 +182,18 @@ func (p *parser) parse(line []byte) []Event {
 		}
 	}
 
+	idle := func() { // a session waits for the user again, while an agent reports back
+		if p.agent == "" {
+			add(Event{Kind: EvIdle})
+		}
+	}
+	prompt := func(text string) {
+		add(Event{Kind: EvPrompt, Label: clean(text), Text: cleanText(text), Recap: r.IsSummary})
+		if strings.HasPrefix(text, "[Request interrupted by user") {
+			idle()
+		}
+	}
+
 	var blocks []block
 	if json.Unmarshal(r.Message.Content, &blocks) != nil {
 		var text string
@@ -152,7 +204,7 @@ func (p *parser) parse(line []byte) []Event {
 		}
 		if err == nil && r.Type == "user" &&
 			!r.IsMeta && text != "" && !strings.HasPrefix(text, "<") {
-			add(Event{Kind: EvPrompt, Label: clean(text), Text: cleanText(text)})
+			prompt(text)
 		}
 	}
 
@@ -175,7 +227,7 @@ func (p *parser) parse(line []byte) []Event {
 			if r.Type == "assistant" {
 				add(Event{Kind: EvText, Text: cleanText(b.Text)})
 			} else if !strings.HasPrefix(b.Text, "<") {
-				add(Event{Kind: EvPrompt, Label: clean(b.Text), Text: cleanText(b.Text)})
+				prompt(b.Text)
 			}
 		case "tool_use":
 			p.tools[b.ID] = b.Name
@@ -210,14 +262,20 @@ func (p *parser) parse(line []byte) []Event {
 			if b.IsError {
 				e.Text = trunc(cleanText(resultText(b.Content)), 600)
 			}
+			// A command that ran and then failed may have changed files before that.
+			e.Ran = !b.IsError || strings.HasPrefix(e.Text, "Exit code")
 			add(e)
 		}
 	}
-	if r.Type == "assistant" && r.Message.StopReason == "end_turn" {
-		if p.agent != "" {
-			add(Event{Kind: EvFinish})
-		} else {
-			add(Event{Kind: EvIdle})
+	if r.Type == "assistant" {
+		switch r.Message.StopReason {
+		case "end_turn":
+			if p.agent != "" {
+				add(Event{Kind: EvFinish})
+			}
+			idle()
+		case "stop_sequence": // Claude Code's own words, when a request failed
+			idle()
 		}
 	}
 	return out
@@ -327,9 +385,16 @@ func describe(tool string, in map[string]any, cwd string) (label string, paths [
 }
 
 // changesOf lists the files a call will change if it succeeds.
-func changesOf(tool string, in map[string]any, cwd string) []string {
+func changesOf(tool string, in map[string]any, cwd string) []change {
 	key := "file_path"
 	switch tool {
+	case "Bash":
+		cmd, _ := in["command"].(string)
+		var out []change
+		for _, p := range shellChanges(cmd, cwd) {
+			out = append(out, change{path: p})
+		}
+		return out
 	case "NotebookEdit":
 		key = "notebook_path"
 	case "Edit", "MultiEdit", "Write":
@@ -337,7 +402,7 @@ func changesOf(tool string, in map[string]any, cwd string) []string {
 		return nil
 	}
 	if f, _ := in[key].(string); f != "" {
-		return []string{absPath(f, cwd)}
+		return []change{{absPath(f, cwd), true}}
 	}
 	return nil
 }

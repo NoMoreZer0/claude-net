@@ -119,7 +119,7 @@ type logEntry struct {
 type callRef struct {
 	agent   *Agent
 	idx     int
-	changes []string
+	changes []change
 }
 
 // World holds what is on screen. Positions are functions of time, not of
@@ -276,9 +276,9 @@ func (w *World) Apply(e Event, instant bool) {
 			record(EvFail, "failed: "+e.Text)
 			w.say(e.T, a, "tool call failed", true)
 		}
-		if !e.Err {
-			for _, p := range ref.changes {
-				w.changed(ref.agent, p, e.T)
+		for _, c := range ref.changes {
+			if e.Ran && !(e.Err && c.sure) {
+				w.changed(ref.agent, c, e.T)
 			}
 		}
 

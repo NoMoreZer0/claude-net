@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -35,6 +36,8 @@ type reading struct {
 	err error
 }
 
+var errUnasked = errors.New("waiting for its first prompt")
+
 // news is how old something may be that a session did before it was found here.
 const news = 10 * time.Second
 
@@ -42,7 +45,7 @@ const news = 10 * time.Second
 const patience = 10 * time.Second
 
 // openProject loads what the sessions of a folder did so far. cwd is that
-// folder if the logs don't tell.
+// folder if the logs don't tell; without both there is nothing to load yet.
 func openProject(o options, cwd string, list []Session, now time.Time) (*project, error) {
 	p := &project{o: o, cwd: cwd, u: &UI{follow: true}, feeds: map[string]*feed{}, seen: map[string]string{}}
 	var evs []Event
@@ -55,6 +58,9 @@ func openProject(o options, cwd string, list []Session, now time.Time) (*project
 			p.cwd = f.cwd()
 			break
 		}
+	}
+	if p.cwd == "" {
+		return nil, errUnasked
 	}
 	p.w = newWorld(repoFor(o, p.cwd))
 	sortEvents(evs)

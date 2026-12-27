@@ -30,8 +30,9 @@ type view struct {
 	hw, hh   float64
 	unit     float64
 	cam      camera
-	x0, x1   int // columns the graph may use
-	y0, y1   int // rows that names may use
+	x0, x1   int  // columns the graph may use
+	y0, y1   int  // rows that names may use
+	small    bool // in a tile there is only room for the names of main hubs
 	sel      *Agent
 	occupied [][4]int
 }
@@ -548,10 +549,14 @@ func (v *view) labels() {
 			list = append(list, a)
 		}
 	}
-	for i := len(w.Agents) - 1; i >= 0; i-- {
+	for i := len(w.Agents) - 1; i >= 0 && !v.small; i-- {
 		if a := w.Agents[i]; a != v.sel && a.Parent != nil {
 			list = append(list, a)
 		}
+	}
+	wide := 30
+	if v.small { // beside a hub in the middle
+		wide = max(0, min(wide, (v.x1-v.x0)/2-4))
 	}
 	// Labels must not sit on other working hubs either.
 	for _, a := range list {
@@ -566,7 +571,9 @@ func (v *view) labels() {
 			continue
 		}
 		head, sub := a.Type, a.Tool+" "+a.Label
-		if about := w.about(a); about != "" || a.Parent != nil {
+		if about := w.about(a); v.small && a.Parent == nil && a.name() != "" {
+			head = a.name()
+		} else if about != "" || a.Parent != nil {
 			head += " · " + about
 		}
 		col := a.Color
@@ -583,7 +590,7 @@ func (v *view) labels() {
 		if a.State == Failed {
 			sc = crimson
 		}
-		head, sub = trunc(head, 30), trunc(sub, 30)
+		head, sub = trunc(head, wide), trunc(sub, wide)
 		if age < 0.4 {
 			sub = scramble(sub, age/0.4, int(w.Now*20))
 		}

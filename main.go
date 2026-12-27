@@ -20,6 +20,7 @@ import (
 const usage = `claude-net: watch Claude Code sessions as a network
 
   claude-net                     follow the open sessions of the current folder live
+  claude-net all                 show every project that has an open session
   claude-net replay [session]    play a past session back
   claude-net list                list recent sessions
   claude-net frame [session]     print one still frame
@@ -46,6 +47,9 @@ Keys and mouse
   l                show or hide the agent list
   space            pause               q       quit
   + and -          replay speed        r       restart the replay
+
+With claude-net all: arrows pick a project, enter or a click flies in, esc flies
+back out.
 `
 
 const (
@@ -130,6 +134,8 @@ func run(args []string) error {
 	switch cmd {
 	case "live":
 		return live(o)
+	case "all":
+		return all(o)
 	case "replay":
 		return replay(o)
 	case "frame":
@@ -345,7 +351,7 @@ func frame(o options) error {
 	return nil
 }
 
-// scene is what the terminal shows.
+// scene is what the terminal shows: one project, or all of them.
 type scene interface {
 	handle(in input, width int) bool // reports whether it was used
 	typing() bool                    // keys are text now, and no commands
